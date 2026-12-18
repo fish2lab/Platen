@@ -32,15 +32,18 @@ impl Drop for TempDir {
     }
 }
 
-/// Build a minimal but structurally valid ICC profile that carries only a
-/// v2 `desc` tag. Enough for IccProfile description / is_srgb checks, not for
-/// lcms2 color transforms.
+/// Build a minimal RGB ICC header that carries only a v2 `desc` tag. Enough
+/// for description / colour-space parsing; lcms2 rejects it, so `is_srgb`
+/// falls back to the name heuristic.
 pub fn fake_icc(description: &str) -> Vec<u8> {
     let mut text = description.as_bytes().to_vec();
     text.push(0);
     let data_len = 12 + text.len();
     let data_off = 144usize;
     let mut raw = vec![0u8; data_off + data_len];
+    raw[12..16].copy_from_slice(b"mntr");
+    raw[16..20].copy_from_slice(b"RGB ");
+    raw[20..24].copy_from_slice(b"XYZ ");
     raw[36..40].copy_from_slice(b"acsp");
     raw[128..132].copy_from_slice(&1u32.to_be_bytes());
     raw[132..136].copy_from_slice(b"desc");

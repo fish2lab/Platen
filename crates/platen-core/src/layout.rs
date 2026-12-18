@@ -102,9 +102,10 @@ impl FrameStyle {
 
     pub fn label(self) -> &'static str {
         match self {
-            FrameStyle::Colophon => "题注",
-            FrameStyle::Folio => "画册",
-            FrameStyle::Museum => "美术馆",
+            // "题注" is the caption toggle; style names must not collide with it.
+            FrameStyle::Colophon => "画册",
+            FrameStyle::Folio => "对开",
+            FrameStyle::Museum => "博物馆",
         }
     }
 
@@ -289,9 +290,25 @@ impl LayoutPlan {
     }
 }
 
+/// Largest canvas edge libjpeg-turbo will encode.
+pub const MAX_JPEG_DIMENSION: u32 = 65_500;
+
+/// Beyond this aspect ratio margins and type stop growing with the photo's
+/// width. Mats are proportioned from the canvas width, which is right up to
+/// ~3:1 (65:24, 6×17); for a 38:1 stitch it would make the top margin alone
+/// three times the photo height and the canvas ten times taller than the
+/// photo. Past the cap the mat is sized as if the photo were `cap`:1.
+pub const MAX_REFERENCE_ASPECT: f32 = 3.0;
+
 fn round_even(v: f32) -> u32 {
     let n = v.max(2.0).round() as u32;
     n + (n & 1)
+}
+
+/// Air between photo edge and keyline: a fixed fraction of the canvas width
+/// (so a 26 MP and a 150 MP frame look alike), never tighter than two strokes.
+fn keyline_gap(canvas_w: f32, frac: f32, stroke: f32) -> f32 {
+    (canvas_w * frac).max(stroke * 2.0).round()
 }
 
 fn plate_label(plate: u32) -> String {
@@ -350,10 +367,16 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
         }
     };
 
-    let wc = round_even(w / (1.0 - 2.0 * side_frac));
+    // `wr` is the canvas width the mat proportions are derived from; it equals
+    // the real canvas width except for panoramas wider than MAX_REFERENCE_ASPECT.
+    let ref_w = if h > 0.0 { w.min(h * MAX_REFERENCE_ASPECT) } else { w };
+    let wr = round_even(ref_w / (1.0 - 2.0 * side_frac));
+    let side_px = (wr - (ref_w.round() as u32).min(wr)) / 2;
+    let wc = round_even((iw + 2 * side_px) as f32);
     let side = ((wc - iw) / 2) as f32;
-    let u = wc as f32 / 13600.0;
-    let top = (wc as f32 * top_frac).round().max(8.0) as u32;
+    let wr_f = wr as f32;
+    let u = wr_f / 13600.0;
+    let top = (wr_f * top_frac).round().max(8.0) as u32;
     let photo_x = side.round();
     let photo_y = top as f32;
     let photo = Rect { x: photo_x, y: photo_y, w, h };
@@ -371,8 +394,8 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
     match style {
         FrameStyle::Colophon => {
             if caption {
-                let gap = (wc as f32 * if panorama { 0.050 } else { 0.040 }).round() as u32;
-                let bottom_margin = (wc as f32 * if panorama { 0.066 } else { 0.058 }).round() as u32;
+                let gap = (wr_f * if panorama { 0.050 } else { 0.040 }).round() as u32;
+                let bottom_margin = (wr_f * if panorama { 0.066 } else { 0.058 }).round() as u32;
                 let plate_size = 236.0 * u;
                 let date_size = 84.0 * u;
                 let camera_size = 108.0 * u;
@@ -437,18 +460,17 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
                 hc_f = top as f32 + h + (top as f32 * 1.16).round();
             }
             if opts.hairline {
-                let gap = (wc as f32 * 0.0020).round().max(8.0) * u.max(0.75);
-                keyline = Some(photo.expanded(gap));
+                keyline = Some(photo.expanded(keyline_gap(wr_f, 0.0020, hairline_width)));
             }
         }
         FrameStyle::Folio => {
             if caption {
-                let gap_rule = (wc as f32 * if panorama { 0.036 } else { 0.026 }).round() as u32;
+                let gap_rule = (wr_f * if panorama { 0.036 } else { 0.026 }).round() as u32;
                 let rule_y = photo_bottom + gap_rule as f32;
                 let text_size = 98.0 * u;
                 let tech_size = 92.0 * u;
-                let baseline = (rule_y + (wc as f32 * if panorama { 0.022 } else { 0.018 }).round() + text_size * 0.74).round();
-                let bottom_margin = (wc as f32 * if panorama { 0.060 } else { 0.054 }).round();
+                let baseline = (rule_y + (wr_f * if panorama { 0.022 } else { 0.018 }).round() + text_size * 0.74).round();
+                let bottom_margin = (wr_f * if panorama { 0.060 } else { 0.054 }).round();
                 hc_f = baseline + text_size * 0.26 + bottom_margin;
 
                 let mut left_parts: Vec<String> = vec![format!("{:02}", plate)];
@@ -494,14 +516,14 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
         }
         FrameStyle::Museum => {
             if caption {
-                let gap = (wc as f32 * if panorama { 0.052 } else { 0.046 }).round() as u32;
+                let gap = (wr_f * if panorama { 0.052 } else { 0.046 }).round() as u32;
                 let plate_size = 188.0 * u;
                 let camera_size = 84.0 * u;
                 let info_size = 76.0 * u;
                 let b1 = (photo_bottom + gap as f32 + plate_size * 0.72).round();
                 let b2 = (b1 + 116.0 * u).round();
                 let b3 = (b2 + 104.0 * u).round();
-                let bottom_margin = (wc as f32 * 0.070).round();
+                let bottom_margin = (wr_f * 0.070).round();
                 hc_f = b3 + 28.0 * u + bottom_margin;
 
                 runs.push(TextRun {
@@ -552,8 +574,7 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
                 hc_f = (top + ih + top) as f32;
             }
             if opts.hairline {
-                let gap = (wc as f32 * 0.0022).round().max(8.0) * u.max(0.75);
-                keyline = Some(photo.expanded(gap));
+                keyline = Some(photo.expanded(keyline_gap(wr_f, 0.0022, hairline_width)));
             }
         }
     }

@@ -1,9 +1,9 @@
 use fast_image_resize::images::Image as FirImage;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
-use turbojpeg::{Decompressor, Image as TjImage, PixelFormat, ScalingFactor, Subsamp};
+use rayon::prelude::*;
+use turbojpeg::{Colorspace, DecompressHeader, Decompressor, Image as TjImage, PixelFormat, ScalingFactor, Subsamp};
 
 use crate::error::{Error, Result};
-use crate::icc::IccProfile;
 
 /// Interleaved RGB8 image.
 #[derive(Clone, Debug)]
@@ -29,86 +29,53 @@ impl RgbImage {
         self.width.max(self.height)
     }
 
-    /// Convert to tightly packed RGBA with an opaque alpha channel (sRGB previews).
-    pub fn to_rgba(&self) -> Vec<u8> {
-        let n = self.width as usize * self.height as usize;
-        let mut out = vec![255u8; n * 4];
-        for (i, px) in self.pixels.chunks_exact(3).enumerate() {
-            let o = i * 4;
-            out[o] = px[0];
-            out[o + 1] = px[1];
-            out[o + 2] = px[2];
-        }
-        out
+    pub fn pitch(&self) -> usize {
+        self.width as usize * 3
     }
 
     /// Convert to the BGRA layout GPUI's RenderImage expects.
     pub fn to_bgra(&self) -> Vec<u8> {
-        let n = self.width as usize * self.height as usize;
-        let mut out = vec![255u8; n * 4];
-        for (i, px) in self.pixels.chunks_exact(3).enumerate() {
-            let o = i * 4;
-            out[o] = px[2];
-            out[o + 1] = px[1];
-            out[o + 2] = px[0];
+        let mut out = Vec::with_capacity(self.width as usize * self.height as usize * 4);
+        for px in self.pixels.chunks_exact(3) {
+            out.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
         out
     }
-
-    pub fn avg_color(&self) -> [u8; 3] {
-        if self.pixels.is_empty() {
-            return [0, 0, 0];
-        }
-        let n = (self.pixels.len() / 3).max(1) as u64;
-        let step = (n / 4096).max(1) as usize * 3;
-        let mut sum = [0u64; 3];
-        let mut count = 0u64;
-        let mut i = 0usize;
-        while i + 2 < self.pixels.len() {
-            sum[0] += self.pixels[i] as u64;
-            sum[1] += self.pixels[i + 1] as u64;
-            sum[2] += self.pixels[i + 2] as u64;
-            count += 1;
-            i += step;
-        }
-        [(sum[0] / count) as u8, (sum[1] / count) as u8, (sum[2] / count) as u8]
-    }
 }
 
-fn repack(image: TjImage<Vec<u8>>, format: PixelFormat) -> Result<RgbImage> {
-    let channels = match format {
-        PixelFormat::RGB => 3usize,
-        PixelFormat::RGBA | PixelFormat::BGRX | PixelFormat::RGBX => 4usize,
-        _ => return Err(Error::Jpeg(format!("unsupported decoder pixel format {format:?}"))),
-    };
-    let row_bytes = image.width * channels;
-    if image.pitch == row_bytes && format == PixelFormat::RGB {
-        return RgbImage::from_pixels(image.width as u32, image.height as u32, image.pixels);
+/// Reject codestreams that cannot be decoded to RGB with a clear message
+/// instead of libjpeg's "Unsupported color conversion request".
+fn ensure_rgb_decodable(header: &DecompressHeader) -> Result<()> {
+    match header.colorspace {
+        Colorspace::CMYK | Colorspace::YCCK => Err(Error::Jpeg("CMYK JPEGs are not supported; export the photo as RGB or grayscale".into())),
+        _ if header.is_lossless => Err(Error::Jpeg("lossless JPEGs are not supported".into())),
+        _ => Ok(()),
     }
-    let mut out = Vec::with_capacity(image.width * image.height * 3);
-    for y in 0..image.height {
-        let row = &image.pixels[y * image.pitch..y * image.pitch + row_bytes];
-        match format {
-            PixelFormat::RGB => out.extend_from_slice(row),
-            PixelFormat::BGRX => {
-                for px in row.chunks_exact(4) {
-                    out.extend_from_slice(&[px[2], px[1], px[0]]);
-                }
-            }
-            _ => {
-                for px in row.chunks_exact(4) {
-                    out.extend_from_slice(&px[..3]);
-                }
-            }
-        }
-    }
-    RgbImage::from_pixels(image.width as u32, image.height as u32, out)
 }
 
 /// Decode a full-resolution JPEG to RGB8 using libjpeg-turbo (SIMD).
 pub fn decode_jpeg_full(data: &[u8]) -> Result<RgbImage> {
-    let image = turbojpeg::decompress(data, PixelFormat::RGB)?;
-    repack(image, PixelFormat::RGB)
+    let mut dec = Decompressor::new()?;
+    let header = dec.read_header(data)?;
+    let mut img = RgbImage::new(header.width as u32, header.height as u32);
+    let pitch = img.pitch();
+    decode_jpeg_into(&mut dec, data, &header, &mut img.pixels, pitch)?;
+    Ok(img)
+}
+
+/// Decode straight into a caller-provided buffer whose rows are `pitch` bytes
+/// apart, e.g. the photo window of a larger canvas. This is what lets export
+/// skip a separate full-size photo buffer and the copy into the canvas.
+pub fn decode_jpeg_into(dec: &mut Decompressor, data: &[u8], header: &DecompressHeader, dst: &mut [u8], pitch: usize) -> Result<()> {
+    ensure_rgb_decodable(header)?;
+    let row = header.width * 3;
+    let needed = if header.height == 0 { 0 } else { pitch * (header.height - 1) + row };
+    if pitch < row || dst.len() < needed {
+        return Err(Error::InvalidInput(format!("decode target too small for {}x{}", header.width, header.height)));
+    }
+    let img = TjImage { pixels: dst, width: header.width, height: header.height, pitch, format: PixelFormat::RGB };
+    dec.decompress(data, img)?;
+    Ok(())
 }
 
 /// Choose the smallest libjpeg-turbo DCT scaling factor whose long edge still
@@ -120,18 +87,12 @@ pub fn choose_scaling_factor(width: usize, height: usize, target_long_edge: u32)
     }
     let mut best: Option<(usize, ScalingFactor)> = None;
     for factor in Decompressor::supported_scaling_factors() {
-        let f = factor.num() as f64 / factor.denom() as f64;
-        if f > 1.0 {
+        if factor.num() > factor.denom() {
             continue;
         }
-        let sw = factor.scale(width);
-        let sh = factor.scale(height);
-        let sl = sw.max(sh);
-        if sl >= target_long_edge as usize {
-            match best {
-                Some((cur, _)) if cur <= sl => {}
-                _ => best = Some((sl, factor)),
-            }
+        let sl = factor.scale(width).max(factor.scale(height));
+        if sl >= target_long_edge as usize && best.is_none_or(|(cur, _)| sl < cur) {
+            best = Some((sl, factor));
         }
     }
     best.map(|(_, f)| f).unwrap_or(ScalingFactor::ONE)
@@ -142,60 +103,37 @@ pub fn choose_scaling_factor(width: usize, height: usize, target_long_edge: u32)
 pub fn decode_jpeg_scaled_rgb(data: &[u8], target_long_edge: u32) -> Result<(RgbImage, ScalingFactor)> {
     let mut dec = Decompressor::new()?;
     let header = dec.read_header(data)?;
+    ensure_rgb_decodable(&header)?;
     let factor = choose_scaling_factor(header.width, header.height, target_long_edge);
     if factor != ScalingFactor::ONE {
         dec.set_scaling_factor(factor)?;
     }
     let scaled = header.scaled(factor);
-    let mut pixels = vec![0u8; scaled.width * scaled.height * 3];
-    let img = TjImage {
-        pixels: pixels.as_mut_slice(),
-        width: scaled.width,
-        height: scaled.height,
-        pitch: scaled.width * 3,
-        format: PixelFormat::RGB,
-    };
-    dec.decompress(data, img)?;
-    Ok((RgbImage { width: scaled.width as u32, height: scaled.height as u32, pixels }, factor))
+    let mut img = RgbImage::new(scaled.width as u32, scaled.height as u32);
+    let pitch = img.pitch();
+    let tj = TjImage { pixels: img.pixels.as_mut_slice(), width: scaled.width, height: scaled.height, pitch, format: PixelFormat::RGB };
+    dec.decompress(data, tj)?;
+    Ok((img, factor))
 }
 
 /// Resize an RGB8 image with Lanczos3 (or another filter) using SIMD.
 pub fn resize_rgb(src: &RgbImage, dst_w: u32, dst_h: u32, filter: FilterType) -> Result<RgbImage> {
+    resize_rgb_with(src, dst_w, dst_h, ResizeAlg::Convolution(filter))
+}
+
+pub fn resize_rgb_with(src: &RgbImage, dst_w: u32, dst_h: u32, alg: ResizeAlg) -> Result<RgbImage> {
     if src.width == dst_w && src.height == dst_h {
         return Ok(src.clone());
     }
-    if dst_w == 0 || dst_h == 0 {
+    if dst_w == 0 || dst_h == 0 || src.width == 0 || src.height == 0 {
         return Err(Error::InvalidInput("resize target has zero dimension".into()));
     }
-    let mut src_view = FirImage::new(src.width, src.height, PixelType::U8x3);
-    src_view.buffer_mut().copy_from_slice(&src.pixels);
+    let src_view = fast_image_resize::images::ImageRef::new(src.width, src.height, &src.pixels, PixelType::U8x3)
+        .map_err(|e| Error::InvalidInput(format!("resize source: {e}")))?;
     let mut dst = FirImage::new(dst_w, dst_h, PixelType::U8x3);
-    let mut resizer = Resizer::new();
-    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(filter));
-    resizer.resize(&src_view, &mut dst, Some(&opts)).map_err(|e| Error::InvalidInput(format!("resize failed: {e}")))?;
-    RgbImage::from_pixels(dst_w, dst_h, dst.buffer().to_vec())
-}
-
-/// Decode a JPEG at reduced DCT scale, resize to the exact requested long edge,
-/// and convert its colors into sRGB for display previews / thumbnails.
-pub fn decode_display_srgb(data: &[u8], icc: Option<&IccProfile>, target_long_edge: u32) -> Result<RgbImage> {
-    let (decoded, _) = decode_jpeg_scaled_rgb(data, target_long_edge)?;
-    let long = decoded.long_edge();
-    let resized = if target_long_edge > 0 && long != target_long_edge {
-        let ratio = target_long_edge as f64 / long as f64;
-        let w = ((decoded.width as f64 * ratio).round() as u32).max(1);
-        let h = ((decoded.height as f64 * ratio).round() as u32).max(1);
-        resize_rgb(&decoded, w, h, FilterType::Lanczos3)?
-    } else {
-        decoded
-    };
-    let mut out = resized;
-    if let Some(profile) = icc {
-        if !profile.is_srgb() {
-            profile.convert_pixels_to_srgb(&mut out.pixels)?;
-        }
-    }
-    Ok(out)
+    let opts = ResizeOptions::new().resize_alg(alg);
+    Resizer::new().resize(&src_view, &mut dst, Some(&opts)).map_err(|e| Error::InvalidInput(format!("resize failed: {e}")))?;
+    RgbImage::from_pixels(dst_w, dst_h, dst.into_vec())
 }
 
 /// Encode RGB8 pixels to JPEG with libjpeg-turbo. Full 4:4:4 chroma is used by
@@ -204,42 +142,61 @@ pub fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8, subsamp: Su
     let mut compressor = turbojpeg::Compressor::new()?;
     compressor.set_quality(quality as i32)?;
     compressor.set_subsamp(subsamp)?;
-    let image = TjImage {
-        pixels: rgb,
-        width: width as usize,
-        height: height as usize,
-        pitch: width as usize * 3,
-        format: PixelFormat::RGB,
-    };
+    let image = TjImage { pixels: rgb, width: width as usize, height: height as usize, pitch: width as usize * 3, format: PixelFormat::RGB };
     Ok(compressor.compress_to_vec(image)?)
+}
+
+/// Displayed size of a `w`×`h` buffer after applying EXIF `orientation`.
+pub fn oriented_size(w: u32, h: u32, orientation: u16) -> (u32, u32) {
+    if matches!(orientation, 5..=8) { (h, w) } else { (w, h) }
+}
+
+/// Write `src` rotated/mirrored by EXIF `orientation` (1..=8; anything else is
+/// treated as 1) into `dst`, whose rows are `pitch` bytes apart.
+///
+/// Every orientation is an affine map from destination (dx, dy) to a source
+/// byte index `base + dx*step_x + dy*step_y`, so the inner loop is a strided
+/// copy without per-pixel branching; rows run in parallel.
+pub fn orient_into(src: &RgbImage, orientation: u16, dst: &mut [u8], pitch: usize) {
+    let (w, h) = (src.width as isize, src.height as isize);
+    let (nw, nh) = oriented_size(src.width, src.height, orientation);
+    let (nw, nh) = (nw as usize, nh as usize);
+    if nw == 0 || nh == 0 {
+        return;
+    }
+    let row = w * 3;
+    let last_row = (h - 1) * row;
+    let last_col = (w - 1) * 3;
+    let (base, step_x, step_y): (isize, isize, isize) = match orientation {
+        2 => (last_col, -3, row),
+        3 => (last_row + last_col, -3, -row),
+        4 => (last_row, 3, -row),
+        5 => (0, row, 3),
+        6 => (last_row, -row, 3),
+        7 => (last_row + last_col, -row, -3),
+        8 => (last_col, row, -3),
+        _ => (0, 3, row),
+    };
+    assert!(pitch >= nw * 3 && dst.len() >= pitch * (nh - 1) + nw * 3, "orient_into target too small");
+    let s = src.pixels.as_slice();
+    dst.par_chunks_mut(pitch).take(nh).enumerate().for_each(|(dy, out)| {
+        let mut si = base + dy as isize * step_y;
+        for px in out[..nw * 3].chunks_exact_mut(3) {
+            let i = si as usize;
+            px.copy_from_slice(&s[i..i + 3]);
+            si += step_x;
+        }
+    });
 }
 
 /// Apply an EXIF orientation (1..=8) to pixel data.
 pub fn apply_orientation(img: RgbImage, orientation: u16) -> RgbImage {
-    if orientation <= 1 || orientation > 8 {
+    if !(2..=8).contains(&orientation) {
         return img;
     }
-    let (w, h) = (img.width as usize, img.height as usize);
-    let swap = matches!(orientation, 5..=8);
-    let (nw, nh) = if swap { (h, w) } else { (w, h) };
-    let mut out = vec![0u8; img.pixels.len()];
-    let src = &img.pixels;
-    for dy in 0..nh {
-        for dx in 0..nw {
-            let (sx, sy) = match orientation {
-                2 => (w - 1 - dx, dy),
-                3 => (w - 1 - dx, h - 1 - dy),
-                4 => (dx, h - 1 - dy),
-                5 => (dy, dx),
-                6 => (dy, h - 1 - dx),
-                7 => (w - 1 - dy, h - 1 - dx),
-                8 => (w - 1 - dy, dx),
-                _ => (dx, dy),
-            };
-            let si = (sy * w + sx) * 3;
-            let di = (dy * nw + dx) * 3;
-            out[di..di + 3].copy_from_slice(&src[si..si + 3]);
-        }
-    }
-    RgbImage { width: nw as u32, height: nh as u32, pixels: out }
+    let (nw, nh) = oriented_size(img.width, img.height, orientation);
+    let mut out = RgbImage::new(nw, nh);
+    let pitch = out.pitch();
+    orient_into(&img, orientation, &mut out.pixels, pitch);
+    out
 }

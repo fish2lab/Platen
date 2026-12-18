@@ -18,10 +18,34 @@ pub struct JpegInfo {
     pub icc: Option<Vec<u8>>,
     pub jfif_density: Option<(u16, u16, u16)>,
     pub icc_chunks: usize,
-    /// Other APPn / COM segments preserved verbatim: XMP APP1, IPTC/Photoshop
-    /// APP13, FlashPix/MPF APP2, other APP3..APP15 and source comments. JFIF
-    /// APP0, Exif APP1 and ICC APP2 are excluded because Platen rebuilds them.
+    /// Other APPn / COM segments carried into exports verbatim, in file order:
+    /// XMP APP1, IPTC/Photoshop APP13, FlashPix APP2, APP3..APP15 and source
+    /// comments. Excluded: segments Platen rebuilds (JFIF APP0, Exif APP1, ICC
+    /// APP2, its own COM) and segments bound to the source codestream, see
+    /// [`codestream_bound_segment`].
     pub extra_segments: Vec<(u8, Vec<u8>)>,
+    /// Human-readable list of source segments that exports deliberately drop.
+    pub dropped_segments: Vec<String>,
+    /// Whether the marker scan reached SOS (or EOI). False means `data` ended
+    /// inside the header, e.g. a truncated head read.
+    pub reached_scan: bool,
+}
+
+/// Segments describing the *source* codestream or file layout rather than the
+/// photograph. Copying them onto a re-encoded file makes them lie:
+///
+/// - Adobe APP14 declares the colour transform of the stored samples
+///   (0 = RGB/CMYK without YCbCr). Platen always writes YCbCr; decoders that
+///   honour APP14 over JFIF (Apple ImageIO) would misread every pixel.
+/// - MPF APP2 indexes secondary images by byte offset after the primary EOI.
+///   Platen writes only the primary image, so the offsets would point into
+///   the new scan data.
+pub fn codestream_bound_segment(marker: u8, payload: &[u8]) -> Option<&'static str> {
+    match marker {
+        0xEE if payload.starts_with(b"Adobe") => Some("APP14 Adobe colour transform"),
+        0xE2 if payload.starts_with(b"MPF\0") => Some("APP2 MPF multi-picture index"),
+        _ => None,
+    }
 }
 
 fn u16_be(data: &[u8], at: usize) -> Option<u16> {
@@ -57,8 +81,10 @@ pub fn parse(data: &[u8]) -> Result<JpegInfo> {
         pos += 1;
         match marker {
             0xD8 | 0x01 | 0xD0..=0xD7 => continue,
-            0xD9 => break,
-            0xDA => break,
+            0xD9 | 0xDA => {
+                info.reached_scan = true;
+                break;
+            }
             _ => {}
         }
         let seg_len = u16_be(data, pos)
@@ -75,27 +101,19 @@ pub fn parse(data: &[u8]) -> Result<JpegInfo> {
                     info.jfif_density = Some((units, xd, yd));
                 }
             }
-            0xE1 => {
-                if payload.starts_with(EXIF_PREFIX) {
-                    if info.exif_app1.is_none() {
-                        info.exif_app1 = Some(payload.to_vec());
-                    }
-                } else {
-                    info.extra_segments.push((marker, payload.to_vec()));
+            0xE1 if payload.starts_with(EXIF_PREFIX) => {
+                if info.exif_app1.is_none() {
+                    info.exif_app1 = Some(payload.to_vec());
                 }
             }
-            0xE2 => {
-                if payload.starts_with(ICC_PREFIX) && payload.len() >= 14 {
-                    let seq = payload[12];
-                    let total = payload[13];
-                    icc_parts.push((seq, total, payload[14..].to_vec()));
-                } else {
-                    info.extra_segments.push((marker, payload.to_vec()));
-                }
+            0xE2 if payload.starts_with(ICC_PREFIX) && payload.len() >= 14 => {
+                icc_parts.push((payload[12], payload[13], payload[14..].to_vec()));
             }
-            0xE3..=0xEF | 0xFE => {
-                info.extra_segments.push((marker, payload.to_vec()));
-            }
+            0xFE if payload == crate::render::PLATEN_COMMENT.as_bytes() => {}
+            0xE1..=0xEF | 0xFE => match codestream_bound_segment(marker, payload) {
+                Some(reason) => info.dropped_segments.push(reason.to_string()),
+                None => info.extra_segments.push((marker, payload.to_vec())),
+            },
             m if is_sof(m) => {
                 if payload.len() >= 6 {
                     info.precision = payload[0];
@@ -208,7 +226,7 @@ pub fn assemble_with_extras(
 ) -> Result<Vec<u8>> {
     let body = scan_body(encoded)?;
     let extras_bytes: usize = extras.iter().map(|(_, p)| p.len() + 4).sum();
-    let mut out = Vec::with_capacity(encoded.len() + 4096 + extras_bytes + icc.map_or(0, |i| i.len()));
+    let mut out = Vec::with_capacity(body.len() + 4096 + extras_bytes + icc.map_or(0, |i| i.len()) + exif_app1.map_or(0, |e| e.len()));
     out.extend_from_slice(&[0xFF, 0xD8]);
     push_segment(&mut out, 0xE0, &jfif_payload(dpi));
     if let Some(exif) = exif_app1 {
@@ -234,9 +252,13 @@ pub fn assemble_with_extras(
         }
     }
     for (marker, payload) in extras {
-        if matches!(marker, 0xE0..=0xEF | 0xFE) && payload.len() <= 65_533 {
-            push_segment(&mut out, *marker, payload);
+        if !matches!(marker, 0xE1..=0xEF | 0xFE) || payload.len() > 65_533 {
+            return Err(Error::Jpeg(format!("cannot carry segment 0xFF{marker:02X} of {} bytes", payload.len())));
         }
+        if *marker == 0xFE && payload == comment.as_bytes() {
+            continue;
+        }
+        push_segment(&mut out, *marker, payload);
     }
     if !comment.is_empty() {
         push_segment(&mut out, 0xFE, comment.as_bytes());

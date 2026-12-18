@@ -11,7 +11,7 @@ pub mod source;
 pub mod typography;
 pub mod verify;
 
-pub use batch::{plan_jobs, run_batch, BatchFailure, BatchJob, BatchProgress, BatchSummary};
+pub use batch::{plan_jobs, run_batch, variant_specs, BatchFailure, BatchJob, BatchProgress, BatchSummary};
 pub use error::{Error, Result};
 pub use exif_meta::PhotoMetadata;
 pub use icc::IccProfile;
@@ -19,5 +19,6 @@ pub use image::RgbImage;
 pub use layout::{build_layout, FrameOptions, FrameStyle, LayoutPlan, MatSurface, Palette};
 pub use preview::{display_image_from_bytes, render_preview, render_thumbnail, DISPLAY_BASE_LONG_EDGE, PREVIEW_SHEET_WIDTH, THUMB_LONG_EDGE};
 pub use render::{output_file_name, render_bytes, render_file, RenderReport};
+pub use source::ExportColor;
 pub use source::{list_photos, PhotoSource};
 pub use verify::{verify_export, VerifyReport};

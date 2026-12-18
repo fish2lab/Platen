@@ -62,7 +62,7 @@ fn malformed_icc_description_tags_do_not_panic() {
     short_desc.truncate(144 + 8);
     short_desc[140..144].copy_from_slice(&8u32.to_be_bytes());
     let profile = IccProfile::from_bytes(short_desc);
-    assert_eq!(profile.description(), "Unlabeled RGB profile");
+    assert_eq!(profile.description(), "Unlabeled profile");
 
     // mluc tag whose data block is >= 8 but < 16 bytes.
     for len in [8usize, 12usize, 15usize] {
@@ -74,7 +74,7 @@ fn malformed_icc_description_tags_do_not_panic() {
         raw[140..144].copy_from_slice(&(len as u32).to_be_bytes());
         raw[144..148].copy_from_slice(b"mluc");
         let profile = IccProfile::from_bytes(raw);
-        assert_eq!(profile.description(), "Unlabeled RGB profile");
+        assert_eq!(profile.description(), "Unlabeled profile");
     }
 
     // mluc record table with absurd record counts/lengths/offsets.
@@ -91,7 +91,7 @@ fn malformed_icc_description_tags_do_not_panic() {
     raw[164..168].copy_from_slice(&u32::MAX.to_be_bytes()); // string offset
     raw[168..170].copy_from_slice(b"en");
     let profile = IccProfile::from_bytes(raw);
-    assert_eq!(profile.description(), "Unlabeled RGB profile");
+    assert_eq!(profile.description(), "Unlabeled profile");
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn verify_accepts_source_without_dimension_tags() {
     let output = tmp.path.join("out.jpg");
     let mut exif = build_exif_app1(96, 64, 1, "Capture One Macintosh", 4, false);
     strip_dimension_tags(&mut exif);
-    assert_eq!(platen_core::exif_meta::exif_raw_dimensions(&exif), Some((0, 0)));
+    assert_eq!(platen_core::exif_meta::exif_raw_dimensions(&exif), None);
     write_jpeg_with_exif(&input, 96, 64, &exif);
 
     let opts = FrameOptions::default();
@@ -167,9 +167,7 @@ fn extra_metadata_segments_are_preserved_verbatim() {
     assert!(report.exif_preserved);
     let out_bytes = std::fs::read(&output).unwrap();
     let out_info = jpeg::parse(&out_bytes).unwrap();
-    let mut expected_extras = extras.clone();
-    expected_extras.push((0xFE, platen_core::render::PLATEN_COMMENT.as_bytes().to_vec()));
-    assert_eq!(out_info.extra_segments, expected_extras, "XMP/IPTC/FlashPix/COM must survive export byte-for-byte");
+    assert_eq!(out_info.extra_segments, extras, "XMP/IPTC/FlashPix/COM must survive export byte-for-byte");
     assert!(out_info.icc.is_none());
 
     let check = verify_export(&input, &output, &opts, false).unwrap();
@@ -192,7 +190,7 @@ fn extra_metadata_segments_are_preserved_verbatim() {
 
 #[test]
 fn batch_collision_numbering_is_sequential() {
-    use platen_core::batch::plan_jobs;
+    use platen_core::batch::{plan_jobs, variant_specs};
     use platen_core::layout::FrameOptions;
     use std::collections::HashSet;
     let out_dir = std::path::PathBuf::from("/virtual/out");
@@ -202,7 +200,7 @@ fn batch_collision_numbering_is_sequential() {
     ];
     let default = FrameOptions::default();
     // Duplicate variants exercise the multi-variant collision path.
-    let jobs = plan_jobs(&inputs, &out_dir, &[default.clone(), default.clone()], None);
+    let jobs = plan_jobs(&variant_specs(&inputs, &[default.clone(), default.clone()], 1), &out_dir);
     let names: Vec<String> = jobs
         .iter()
         .map(|j| j.output.file_name().unwrap().to_string_lossy().into_owned())

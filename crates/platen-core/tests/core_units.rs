@@ -3,12 +3,12 @@ mod common;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use platen_core::batch::plan_jobs;
+use platen_core::batch::{plan_jobs, variant_specs};
 use platen_core::exif_meta::{
     exif_raw_dimensions, format_number, month_name, parse_metadata, patch_exif_app1,
     read_metadata_from_parts, PhotoMetadata,
 };
-use platen_core::icc::{ensure_rgb_profile, resolve_palette, IccProfile};
+use platen_core::icc::{resolve_palette, IccProfile};
 use platen_core::image::{
     apply_orientation, decode_jpeg_full, encode_jpeg, RgbImage,
 };
@@ -411,14 +411,11 @@ fn metadata_formatting_helpers() {
 fn malformed_inputs_return_err_not_panic() {
     // ICC: garbage bytes yield a readable fallback description, not a panic.
     let bad = IccProfile::from_bytes(vec![0xAB; 256]);
-    assert_eq!(bad.description(), "Unlabeled RGB profile");
+    assert_eq!(bad.description(), "Unlabeled profile");
     assert!(!bad.is_srgb());
     assert!(bad.raw().len() == 256);
-    assert!(bad.srgb_to_self_transform().is_err());
-    assert!(bad.self_to_srgb_transform().is_err());
+    assert!(bad.srgb_converter().is_err());
     assert!(bad.convert_srgb_to_self(&[[1, 2, 3]]).is_err());
-    assert!(ensure_rgb_profile(&[0u8; 64]).is_err());
-    assert!(ensure_rgb_profile(&vec![0u8; 200]).is_err());
     let colors = [[10, 20, 30]; 4];
     assert!(resolve_palette(Some(&bad), colors).is_err());
 
@@ -434,7 +431,7 @@ fn malformed_inputs_return_err_not_panic() {
     let mut truncated = fake_icc("sRGB IEC61966-2.1");
     truncated.truncate(40);
     let trunc_profile = IccProfile::from_bytes(truncated);
-    assert_eq!(trunc_profile.description(), "Unlabeled RGB profile");
+    assert_eq!(trunc_profile.description(), "Unlabeled profile");
     assert!(!trunc_profile.is_srgb());
 
     let tmp = TempDir::new("platen-malformed");
@@ -461,7 +458,6 @@ fn malformed_inputs_return_err_not_panic() {
     // Image helpers validate inputs.
     assert!(RgbImage::from_pixels(4, 4, vec![0u8; 10]).is_err());
     let img = RgbImage::from_pixels(2, 2, vec![0u8; 12]).unwrap();
-    assert_eq!(img.to_rgba().len(), 16);
     assert_eq!(img.to_bgra().len(), 16);
     // Orientation outside 1..=8 is identity.
     let same = apply_orientation(img.clone(), 0);
@@ -690,76 +686,55 @@ fn plan_jobs_collision_disambiguation() {
         PathBuf::from("/c/shot.jpg"),
     ];
     let default = FrameOptions::default();
+    let names_of = |jobs: &[platen_core::BatchJob]| -> Vec<String> {
+        jobs.iter().map(|j| j.output.file_name().unwrap().to_string_lossy().into_owned()).collect()
+    };
 
     // Single variant, identical stems -> -2, -3 suffixes, unique paths.
-    let jobs = plan_jobs(&inputs, &out_dir, std::slice::from_ref(&default), None);
-    assert_eq!(jobs.len(), 3);
-    let names: Vec<String> = jobs
-        .iter()
-        .map(|j| j.output.file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(names[0], "shot__paper__colophon.jpg");
-    assert_eq!(names[1], "shot__paper__colophon-2.jpg");
-    assert_eq!(names[2], "shot__paper__colophon-3.jpg");
-    assert_eq!(names.iter().collect::<HashSet<_>>().len(), 3);
+    let jobs = plan_jobs(&variant_specs(&inputs, std::slice::from_ref(&default), 1), &out_dir);
+    assert_eq!(names_of(&jobs), ["shot__paper__colophon.jpg", "shot__paper__colophon-2.jpg", "shot__paper__colophon-3.jpg"]);
     for (job, input) in jobs.iter().zip(inputs.iter()) {
         assert_eq!(&job.input, input);
         assert_eq!(job.output.parent(), Some(out_dir.as_path()));
     }
+    // Plates count up by input position.
+    assert_eq!(jobs.iter().map(|j| j.options.plate).collect::<Vec<_>>(), [1, 2, 3]);
+    let from_seven = plan_jobs(&variant_specs(&inputs, std::slice::from_ref(&default), 7), &out_dir);
+    assert_eq!(from_seven.iter().map(|j| j.options.plate).collect::<Vec<_>>(), [7, 8, 9]);
 
     // Deterministic across calls.
-    let jobs_again = plan_jobs(&inputs, &out_dir, std::slice::from_ref(&default), None);
-    let names_again: Vec<_> = jobs_again.iter().map(|j| j.output.clone()).collect();
-    let names_first: Vec<_> = jobs.iter().map(|j| j.output.clone()).collect();
-    assert_eq!(names_first, names_again);
+    let again = plan_jobs(&variant_specs(&inputs, std::slice::from_ref(&default), 1), &out_dir);
+    assert_eq!(names_of(&again), names_of(&jobs));
 
-    // Multiple distinct variants, colliding stems -> 6 unique outputs.
+    // Multiple distinct variants, colliding stems -> 6 unique outputs; one plate per input.
     let variants = vec![
         FrameOptions::new().with_surface(MatSurface::ArchivalPaper).with_style(FrameStyle::Colophon),
         FrameOptions::new().with_surface(MatSurface::DarkroomCharcoal).with_style(FrameStyle::Museum),
     ];
-    let multi = plan_jobs(&inputs, &out_dir, &variants, None);
+    let multi = plan_jobs(&variant_specs(&inputs, &variants, 1), &out_dir);
     assert_eq!(multi.len(), 6);
-    let multi_paths: HashSet<PathBuf> = multi.iter().map(|j| j.output.clone()).collect();
-    assert_eq!(multi_paths.len(), 6, "duplicate output paths: {:?}", multi.iter().map(|j| &j.output).collect::<Vec<_>>());
-    for job in &multi {
-        assert_eq!(job.output.extension().and_then(|e| e.to_str()), Some("jpg"));
-        assert_eq!(job.output.parent(), Some(out_dir.as_path()));
-    }
+    assert_eq!(multi.iter().map(|j| j.output.clone()).collect::<HashSet<_>>().len(), 6);
+    assert_eq!(multi.iter().map(|j| j.options.plate).collect::<Vec<_>>(), [1, 1, 2, 2, 3, 3]);
 
     // Duplicate variant entries (identical slugs) still produce unique outputs.
-    let dup_variants = vec![default.clone(), default.clone()];
-    let dup = plan_jobs(&inputs, &out_dir, &dup_variants, None);
-    assert_eq!(dup.len(), 6);
-    let dup_paths: HashSet<PathBuf> = dup.iter().map(|j| j.output.clone()).collect();
-    assert_eq!(dup_paths.len(), 6, "duplicate variant outputs collided: {:?}", dup.iter().map(|j| &j.output).collect::<Vec<_>>());
+    let dup = plan_jobs(&variant_specs(&inputs, &[default.clone(), default.clone()], 1), &out_dir);
+    assert_eq!(dup.iter().map(|j| j.output.clone()).collect::<HashSet<_>>().len(), 6);
 
-    // Custom out_names colliding for same-stem inputs with one variant.
-    let custom = vec!["same.jpg".to_string(), "same.jpg".to_string()];
-    let two_inputs = vec![PathBuf::from("/a/shot.jpg"), PathBuf::from("/b/shot.jpg")];
-    let custom_jobs = plan_jobs(&two_inputs, &out_dir, std::slice::from_ref(&default), Some(&custom));
-    assert_eq!(custom_jobs.len(), 2);
-    let custom_paths: HashSet<PathBuf> = custom_jobs.iter().map(|j| j.output.clone()).collect();
-    assert_eq!(custom_paths.len(), 2);
-    assert_eq!(custom_jobs[0].output, out_dir.join("same.jpg"));
-    assert_eq!(custom_jobs[1].output, out_dir.join("same-2.jpg"));
-
-    // Custom out_names plus multiple variants: all four outputs unique.
-    let custom2 = vec!["same.jpg".to_string(), "same.jpg".to_string()];
-    let custom_multi = plan_jobs(&two_inputs, &out_dir, &variants, Some(&custom2));
-    assert_eq!(custom_multi.len(), 4);
-    let custom_multi_paths: HashSet<PathBuf> = custom_multi.iter().map(|j| j.output.clone()).collect();
-    assert_eq!(custom_multi_paths.len(), 4);
+    // Case-only differences are the same file on case-insensitive APFS, and
+    // A.jpg / A.jpeg share a stem: both must be disambiguated.
+    let mixed = [PathBuf::from("/x/A.jpg"), PathBuf::from("/y/a.jpg"), PathBuf::from("/x/A.jpeg")];
+    let mixed_jobs = plan_jobs(&variant_specs(&mixed, std::slice::from_ref(&default), 1), &out_dir);
+    let lower: HashSet<String> = names_of(&mixed_jobs).iter().map(|n| n.to_lowercase()).collect();
+    assert_eq!(lower.len(), 3, "{:?}", names_of(&mixed_jobs));
+    assert_eq!(names_of(&mixed_jobs), ["A__paper__colophon.jpg", "a__paper__colophon-2.jpg", "A__paper__colophon-3.jpg"]);
 
     // Options are sanitized on generated jobs (plate 0 -> 1).
-    let unsanitized = FrameOptions::new().with_plate(0);
-    let sanitized_jobs = plan_jobs(&two_inputs[..1], &out_dir, &[unsanitized], None);
-    assert_eq!(sanitized_jobs.len(), 1);
-    assert_eq!(sanitized_jobs[0].options.plate, 1);
+    let sanitized = plan_jobs(&[(inputs[0].clone(), FrameOptions::new().with_plate(0))], &out_dir);
+    assert_eq!(sanitized[0].options.plate, 1);
 
     // Empty inputs or variants -> no jobs.
-    assert!(plan_jobs(&[], &out_dir, &variants, None).is_empty());
-    assert!(plan_jobs(&two_inputs, &out_dir, &[], None).is_empty());
+    assert!(plan_jobs(&variant_specs(&[], &variants, 1), &out_dir).is_empty());
+    assert!(plan_jobs(&variant_specs(&inputs, &[], 1), &out_dir).is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -820,11 +795,13 @@ fn verify_export_passes_good_output_and_detects_failures() {
     assert!(!bad_caption.ok, "wrong style/caption combination must not pass");
     assert!(bad_caption.checks.iter().any(|c| !c.ok));
 
-    // Wrong surface alone does not change geometry/metadata: documented behavior
-    // of verify (it checks geometry, EXIF, ICC bytes and photo pixels, not mat color).
+    // Wrong surface keeps geometry and metadata identical; only the sampled mat
+    // colour gives it away.
     let other_surface = opts.clone().with_surface(MatSurface::DarkroomCharcoal);
-    let same_surface_verify = verify_export(&input, &out, &other_surface, false).expect("verify other surface");
-    assert!(same_surface_verify.ok, "verify is palette-agnostic; geometry is unchanged");
+    let wrong_surface = verify_export(&input, &out, &other_surface, false).expect("verify other surface");
+    assert!(!wrong_surface.ok, "a paper export must not verify as darkroom");
+    let failed: Vec<&str> = wrong_surface.checks.iter().filter(|c| !c.ok).map(|c| c.name.as_str()).collect();
+    assert_eq!(failed, ["mat_surface_color"]);
 
     // Tampered pixel region: same dims/EXIF/ICC, flat wrong image -> only PSNR fails.
     let out_bytes = std::fs::read(&out).unwrap();
@@ -900,7 +877,8 @@ fn preview_pipeline_composes_small_sheet() {
     assert_eq!(sheet.height, expected_plan.canvas_h);
     assert_eq!(sheet.pixels.len(), sheet.width as usize * sheet.height as usize * 3);
 
+    // Thumbnails downscale to 256 px but never upscale a smaller source.
     let thumb = render_thumbnail(&input_bytes, source.icc.as_ref(), source.metadata.orientation)
         .expect("thumbnail");
-    assert_eq!(thumb.long_edge(), 256);
+    assert_eq!(thumb.long_edge(), 64);
 }

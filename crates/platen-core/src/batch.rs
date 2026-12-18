@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -8,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 use crate::layout::FrameOptions;
 use crate::render::{peak_rss_mb, render_file, RenderReport};
-use crate::source::PhotoSource;
 
 #[derive(Clone, Debug)]
 pub struct BatchJob {
@@ -46,47 +46,44 @@ pub struct BatchSummary {
     pub errors: Vec<BatchFailure>,
 }
 
-/// Build one job per input × variant, resolving output file name collisions
-/// deterministically (two input files with the same stem).
-pub fn plan_jobs(inputs: &[PathBuf], out_dir: &Path, variants: &[FrameOptions], out_names: Option<&[String]>) -> Vec<BatchJob> {
-    let mut jobs = Vec::new();
-    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (i, input) in inputs.iter().enumerate() {
-        for opts in variants {
-            let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
-            let base = match out_names.and_then(|n| n.get(i)) {
-                Some(custom) => custom.clone(),
-                None if variants.len() > 1 => format!(
-                    "{stem}__{}__{}{}.jpg",
-                    opts.surface.slug(),
-                    opts.style.slug(),
-                    if opts.hairline { "" } else { "-plain" }
-                ),
-                None => crate::render::output_file_name(input, opts),
-            };
-            // Disambiguate any collision (same stem, duplicate variants, custom
-            // out_names) with the lowest free -2, -3, … suffix, and register the
-            // final name so later jobs can never pick it again.
+/// Assign one output path per (input, options) pair inside `out_dir`.
+///
+/// Names follow [`output_file_name`](crate::render::output_file_name). Any
+/// collision — two inputs sharing a stem, `A.jpg` + `A.jpeg`, or names that
+/// differ only in case, which are the *same file* on macOS' default
+/// case-insensitive APFS — gets the lowest free `-2`, `-3`, … suffix, and the
+/// final name is registered so later jobs can never reuse it.
+pub fn plan_jobs(specs: &[(PathBuf, FrameOptions)], out_dir: &Path) -> Vec<BatchJob> {
+    let mut used: HashSet<String> = HashSet::new();
+    specs
+        .iter()
+        .map(|(input, opts)| {
+            let base = crate::render::output_file_name(input, opts);
             let mut name = base.clone();
-            if used.contains(&name) {
+            let mut n = 2usize;
+            while !used.insert(name.to_lowercase()) {
                 let path = Path::new(&base);
-                let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
                 let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("jpg");
-                let mut n = 2usize;
-                loop {
-                    let candidate = format!("{file_stem}-{n}.{ext}");
-                    if !used.contains(&candidate) {
-                        name = candidate;
-                        break;
-                    }
-                    n += 1;
-                }
+                name = format!("{stem}-{n}.{ext}");
+                n += 1;
             }
-            used.insert(name.clone());
-            jobs.push(BatchJob { input: input.clone(), output: out_dir.join(name), options: opts.clone().sanitized() });
-        }
-    }
-    jobs
+            BatchJob { input: input.clone(), output: out_dir.join(name), options: opts.clone().sanitized() }
+        })
+        .collect()
+}
+
+/// Cross every input with every variant (input-major), numbering plates by
+/// input position from `first_plate` — the same rule the app's filmstrip uses.
+pub fn variant_specs(inputs: &[PathBuf], variants: &[FrameOptions], first_plate: u32) -> Vec<(PathBuf, FrameOptions)> {
+    inputs
+        .iter()
+        .enumerate()
+        .flat_map(|(i, input)| {
+            let plate = first_plate.max(1).saturating_add(i as u32);
+            variants.iter().map(move |v| (input.clone(), v.clone().with_plate(plate)))
+        })
+        .collect()
 }
 
 /// Run full-resolution export jobs across a bounded rayon pool. Each job
@@ -139,10 +136,4 @@ where
         outputs,
         errors,
     })
-}
-
-/// Inspect a folder quickly (header-only) to demonstrate import latency.
-pub fn inspect_folder(dir: &Path) -> Result<Vec<PhotoSource>> {
-    let files = crate::source::list_photos(dir)?;
-    Ok(files.iter().filter_map(|p| PhotoSource::from_path(p).ok()).collect())
 }

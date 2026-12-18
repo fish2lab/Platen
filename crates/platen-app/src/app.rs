@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,8 @@ use image::{Frame as ImageFrame, RgbaImage};
 use platen_core::exif_meta::format_number;
 use platen_core::render::default_output_path;
 use platen_core::{
-    build_layout, display_image_from_bytes, list_photos, render_file, render_preview,
-    render_thumbnail, run_batch, BatchJob, BatchProgress, FrameOptions, FrameStyle, MatSurface,
+    build_layout, display_image_from_bytes, list_photos, plan_jobs, render_file, render_preview,
+    render_thumbnail, run_batch, BatchProgress, FrameOptions, FrameStyle, MatSurface,
     PhotoMetadata, PhotoSource, RgbImage, DISPLAY_BASE_LONG_EDGE, PREVIEW_SHEET_WIDTH,
 };
 
@@ -29,6 +29,21 @@ const INSPECTOR_W: f32 = 302.0;
 const CANVAS_PAD: f32 = 44.0;
 const QUALITY: u8 = 96;
 const BASE_CACHE_CAP: usize = 3;
+/// Concurrent filmstrip decodes. Each reads a whole JPEG (≈60 MB for 100 MP),
+/// so a fixed pool keeps a 300-photo folder from fanning out across every
+/// executor thread at once.
+const THUMB_WORKERS: usize = 4;
+/// Export subfolder used when no `--out` directory is given.
+pub const EXPORT_SUBDIR: &str = "Platen Exports";
+
+/// Where exports go.
+#[derive(Clone, Debug)]
+pub enum ExportTarget {
+    /// `--out <dir>`: one fixed directory for every folder.
+    Fixed(PathBuf),
+    /// `<current folder>/Platen Exports`, following ⌘O.
+    BesideFolder,
+}
 
 struct PhotoEntry {
     path: PathBuf,
@@ -72,7 +87,7 @@ enum ExportState {
 
 pub struct PlatenApp {
     folder: PathBuf,
-    export_dir: PathBuf,
+    export_target: ExportTarget,
     photos: Vec<PhotoEntry>,
     selected: usize,
     surface: MatSurface,
@@ -84,6 +99,9 @@ pub struct PlatenApp {
     strip_scroll: ScrollHandle,
     preview: Option<PreviewImage>,
     preview_seq: u64,
+    /// Mirror of `preview_seq` readable from background tasks, so queued
+    /// decodes for a superseded request bail out before reading the file.
+    preview_latest: Arc<AtomicU64>,
     preview_loading: bool,
     preview_error: Option<String>,
     folder_seq: u64,
@@ -100,14 +118,14 @@ pub struct PlatenApp {
 impl PlatenApp {
     pub fn new(
         folder: PathBuf,
-        export_dir: PathBuf,
+        export_target: ExportTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let mut this = Self {
             folder: folder.clone(),
-            export_dir,
+            export_target,
             photos: Vec::new(),
             selected: 0,
             surface: MatSurface::ArchivalPaper,
@@ -119,6 +137,7 @@ impl PlatenApp {
             strip_scroll: ScrollHandle::new(),
             preview: None,
             preview_seq: 0,
+            preview_latest: Arc::new(AtomicU64::new(0)),
             preview_loading: false,
             preview_error: None,
             folder_seq: 0,
@@ -134,6 +153,20 @@ impl PlatenApp {
         this
     }
 
+    fn export_dir(&self) -> PathBuf {
+        match &self.export_target {
+            ExportTarget::Fixed(dir) => dir.clone(),
+            ExportTarget::BesideFolder => self.folder.join(EXPORT_SUBDIR),
+        }
+    }
+
+    /// Invalidate every in-flight preview request; returns the new sequence.
+    fn bump_preview_seq(&mut self) -> u64 {
+        self.preview_seq += 1;
+        self.preview_latest.store(self.preview_seq, Ordering::SeqCst);
+        self.preview_seq
+    }
+
     fn frame_options(&self, idx: usize) -> FrameOptions {
         FrameOptions {
             surface: self.surface,
@@ -147,7 +180,7 @@ impl PlatenApp {
 
     fn load_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.folder_seq += 1;
-        self.preview_seq += 1;
+        self.bump_preview_seq();
         self.export_seq += 1;
         self.folder = folder.clone();
         self.photos.clear();
@@ -202,37 +235,33 @@ impl PlatenApp {
 
     fn spawn_thumbnails(&self, cx: &mut Context<Self>) {
         let folder_seq = self.folder_seq;
-        for (idx, entry) in self.photos.iter().enumerate() {
-            let path = entry.path.clone();
-            cx.spawn(async move |this, cx| {
+        let paths: Arc<Vec<PathBuf>> = Arc::new(self.photos.iter().map(|e| e.path.clone()).collect());
+        let next = Arc::new(AtomicUsize::new(0));
+        for _ in 0..THUMB_WORKERS.min(paths.len()) {
+            let (paths, next) = (paths.clone(), next.clone());
+            cx.spawn(async move |this, cx| loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = paths.get(idx).cloned() else { break };
+                let current = this.update(cx, |app, _| app.folder_seq == folder_seq).unwrap_or(false);
+                if !current {
+                    break;
+                }
                 let task_path = path.clone();
                 let thumb = cx
                     .background_spawn(async move {
-                        let source =
-                            PhotoSource::from_path(&task_path).map_err(|e| e.to_string())?;
                         let bytes = std::fs::read(&task_path).map_err(|e| e.to_string())?;
-                        let rgb = render_thumbnail(
-                            &bytes,
-                            source.icc.as_ref(),
-                            source.metadata.orientation,
-                        )
-                        .map_err(|e| e.to_string())?;
-                        Ok::<RgbImage, String>(rgb)
+                        let source = PhotoSource::from_bytes(&task_path, &bytes).map_err(|e| e.to_string())?;
+                        render_thumbnail(&bytes, source.icc.as_ref(), source.metadata.orientation).map_err(|e| e.to_string())
                     })
                     .await;
-                let Ok(rgb) = thumb else { return };
-                let Some(image) = render_image_from_rgb(&rgb) else {
-                    return;
-                };
+                let Some(image) = thumb.ok().as_ref().and_then(render_image_from_rgb) else { continue };
                 let _ = this.update(cx, |app, cx| {
                     if app.folder_seq != folder_seq {
                         return;
                     }
-                    if let Some(entry) = app.photos.get_mut(idx) {
-                        if entry.path == path {
-                            entry.thumb = Some(image);
-                            cx.notify();
-                        }
+                    if let Some(entry) = app.photos.get_mut(idx).filter(|e| e.path == path) {
+                        entry.thumb = Some(image);
+                        cx.notify();
                     }
                 });
             })
@@ -255,8 +284,10 @@ impl PlatenApp {
             self.preview = None;
             return;
         };
+        let path = entry.path.clone();
+        let meta = entry.meta.clone();
         let key = PreviewKey {
-            path: entry.path.clone(),
+            path: path.clone(),
             surface: self.surface,
             style: self.style,
             hairline: self.hairline,
@@ -266,17 +297,15 @@ impl PlatenApp {
         if self.preview.as_ref().is_some_and(|p| p.key == key) {
             // The displayed preview already matches: invalidate any in-flight
             // request so a stale sheet cannot overwrite it when it resolves.
-            self.preview_seq += 1;
+            self.bump_preview_seq();
             self.preview_loading = false;
             return;
         }
-        self.preview_seq += 1;
-        let seq = self.preview_seq;
+        let seq = self.bump_preview_seq();
+        let latest = self.preview_latest.clone();
         let folder_seq = self.folder_seq;
         self.preview_loading = true;
         self.preview_error = None;
-        let path = entry.path.clone();
-        let meta = entry.meta.clone();
         let opts = self.frame_options(self.selected);
         let cached = self
             .base_cache
@@ -287,12 +316,15 @@ impl PlatenApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
+                    if latest.load(Ordering::SeqCst) != seq {
+                        return Err("superseded".to_string());
+                    }
                     let (base, fresh) = match cached {
                         Some(base) => (base, false),
                         None => {
-                            let source =
-                                PhotoSource::from_path(&path).map_err(|e| e.to_string())?;
                             let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                            let source =
+                                PhotoSource::from_bytes(&path, &bytes).map_err(|e| e.to_string())?;
                             let base = display_image_from_bytes(
                                 &bytes,
                                 source.icc.as_ref(),
@@ -441,7 +473,7 @@ impl PlatenApp {
         let input = self.photos[idx].path.clone();
         let file_label = self.photos[idx].file_name.clone();
         let opts = self.frame_options(idx);
-        let out_dir = self.export_dir.clone();
+        let out_dir = self.export_dir();
         let out_path = default_output_path(&out_dir, &input, &opts);
         self.export_seq += 1;
         let seq = self.export_seq;
@@ -511,21 +543,16 @@ impl PlatenApp {
         if self.photos.is_empty() || matches!(self.export_state, ExportState::Running { .. }) {
             return;
         }
-        let out_dir = self.export_dir.clone();
-        let jobs: Vec<BatchJob> = self
+        let out_dir = self.export_dir();
+        // Same collision rules as the CLI: `A.jpg` + `A.jpeg` would otherwise
+        // map to one output file and two workers would write it concurrently.
+        let specs: Vec<(PathBuf, FrameOptions)> = self
             .photos
             .iter()
             .enumerate()
-            .map(|(idx, entry)| {
-                let opts = self.frame_options(idx);
-                let output = default_output_path(&out_dir, &entry.path, &opts);
-                BatchJob {
-                    input: entry.path.clone(),
-                    output,
-                    options: opts,
-                }
-            })
+            .map(|(idx, entry)| (entry.path.clone(), self.frame_options(idx)))
             .collect();
+        let jobs = plan_jobs(&specs, &out_dir);
         let total = jobs.len();
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -583,7 +610,7 @@ impl PlatenApp {
                                 .unwrap_or_default();
                             app.notice = Some(format!("{} 张失败：{}", summary.failed, first));
                         } else {
-                            app.notice = Some(format!("已导出到 {}", app.export_dir.display()));
+                            app.notice = Some(format!("已导出到 {}", app.export_dir().display()));
                         }
                     }
                     Err(err) => {
@@ -1481,7 +1508,7 @@ impl PlatenApp {
                     .items_center()
                     .justify_between()
                     .child(caps("输出", 8.0, theme::FAINT))
-                    .child(text(display_path(&self.export_dir), 9.5, theme::MUTED))
+                    .child(text(display_path(&self.export_dir()), 9.5, theme::MUTED))
                     .into_any_element(),
             )
             .child(

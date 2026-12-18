@@ -3,7 +3,7 @@ mod theme;
 
 use std::path::PathBuf;
 
-use app::PlatenApp;
+use app::{ExportTarget, PlatenApp};
 use gpui_kit::*;
 
 gpui_kit::actions!(
@@ -40,15 +40,14 @@ fn main() {
             _ => {}
         }
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let folder = folder.unwrap_or_else(|| {
-        let candidate = cwd.join("test");
-        if candidate.is_dir() { candidate } else { cwd.clone() }
-    });
-    let export_dir = export_dir.unwrap_or_else(|| cwd.join("exports"));
+    let folder = folder.unwrap_or_else(default_folder);
+    let export_target = export_dir.map_or(ExportTarget::BesideFolder, ExportTarget::Fixed);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
+        // Single-window app: closing the window must not leave a windowless
+        // process in the Dock with no way to reopen it.
+        .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.bind_keys([
@@ -104,12 +103,30 @@ fn main() {
                 app_owns_titlebar_drag: true,
                 ..Default::default()
             };
-            let export_dir = export_dir.clone();
+            let export_target = export_target.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
                 let folder = folder.clone();
-                let export_dir = export_dir.clone();
-                cx.new(|cx| PlatenApp::new(folder, export_dir, window, cx))
+                let export_target = export_target.clone();
+                cx.new(|cx| PlatenApp::new(folder, export_target, window, cx))
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// Folder to open when none is given: `./test` during development, the
+/// user's Pictures folder when launched from Finder (whose working directory
+/// is `/`), otherwise the working directory.
+fn default_folder() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let dev = cwd.join("test");
+    if dev.is_dir() {
+        return dev;
+    }
+    if cwd.parent().is_none() {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let pictures = home.join("Pictures");
+            return if pictures.is_dir() { pictures } else { home };
+        }
+    }
+    cwd
 }

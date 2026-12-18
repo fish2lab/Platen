@@ -198,12 +198,6 @@ fn layout_fitted(text: &str, role: FontRole, size: f32, tracking_em: f32, fit_wi
     }
 }
 
-/// Measure a single run after applying auto-fit. Returns (width_px, fitted_size_px).
-pub fn measure_run(text: &str, role: FontRole, size: f32, tracking_em: f32, fit_width: Option<f32>) -> (f32, f32) {
-    let (_, shaped) = layout_fitted(text, role, size, tracking_em, fit_width);
-    (shaped.width, shaped.size)
-}
-
 /// Rasterize all text runs directly into an interleaved RGB8 canvas. Glyphs are
 /// vector outlines rasterized at the exact target resolution by swash.
 pub fn draw_runs(pixels: &mut [u8], canvas_w: u32, canvas_h: u32, runs: &[TextRun], colors: &TextColors) -> Result<()> {
@@ -272,27 +266,4 @@ pub fn draw_runs(pixels: &mut [u8], canvas_w: u32, canvas_h: u32, runs: &[TextRu
         }
     }
     Ok(())
-}
-
-/// High-quality text rendering for UI-style overlays is handled by GPUI; this
-/// helper exists for tests and previews.
-pub fn preview_text_run(text: &str, size: f32, role: FontRole, tracking_em: f32) -> Result<(u32, u32, Vec<u8>)> {
-    let (_, shaped) = layout_fitted(text, role, size, tracking_em, None);
-    let pad = (size * 0.5).ceil() as u32;
-    let w = shaped.width.ceil() as u32 + pad * 2;
-    let h = (size * 1.5).ceil() as u32 + pad * 2;
-    let mut pixels = vec![255u8; (w * h * 3) as usize];
-    let run = TextRun {
-        text: text.to_string(),
-        font: role,
-        size,
-        tracking_em,
-        color: ColorRole::Ink,
-        align: TextAlign::Left,
-        x: pad as f32,
-        baseline: pad as f32 + size * 0.9,
-        fit_width: None,
-    };
-    draw_runs(&mut pixels, w, h, &[run], &TextColors { ink: [0, 0, 0], muted: [80, 80, 80] })?;
-    Ok((w, h, pixels))
 }

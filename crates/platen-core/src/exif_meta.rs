@@ -615,47 +615,111 @@ pub fn read_metadata_from_parts(width: u32, height: u32, exif_app1: Option<&[u8]
     parse_metadata(&info)
 }
 
-#[allow(dead_code)]
-pub fn exif_raw_dimensions(app1: &[u8]) -> Option<(u32, u32)> {
+/// What [`refresh_thumbnail`] did to the IFD1 thumbnail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailUpdate {
+    /// The source carried no IFD1.
+    Absent,
+    /// The thumbnail bytes were replaced in their original slot.
+    Replaced,
+    /// IFD1 was unlinked because a fresh thumbnail could not fit the slot (or
+    /// the thumbnail was not a JPEG), so no stale preview survives.
+    Removed,
+}
+
+/// Replace the IFD1 JPEG thumbnail with `encode(capacity)` in place.
+///
+/// The thumbnail shows the *source* photo; after framing it would be served
+/// by thumbnail APIs (ImageIO's `CreateThumbnailFromImageIfAbsent`) as an
+/// unframed, differently-proportioned preview. The new JPEG is written into
+/// the old slot, `JPEGInterchangeFormatLength` is updated and the tail is
+/// zeroed, so every other offset in the TIFF stays valid and the APP1 length
+/// never changes. If nothing fits, IFD0's next-IFD link is cleared.
+pub fn refresh_thumbnail(app1: &mut [u8], encode: impl FnOnce(usize) -> Option<Vec<u8>>) -> ThumbnailUpdate {
     let base = if app1.starts_with(crate::jpeg::EXIF_PREFIX) { 6 } else { 0 };
-    let tiff = &app1[base..];
-    let little = match tiff.get(0..2)? { b"II" => true, b"MM" => false, _ => return None };
-    let ifd0 = read_u32(tiff, 4, little)? as usize;
-    let n = read_u16(tiff, ifd0, little)? as usize;
-    let mut out = (0u32, 0u32);
-    for i in 0..n {
-        let e = ifd0 + 2 + i * 12;
-        let tag = read_u16(tiff, e, little)?;
-        let typ = read_u16(tiff, e + 2, little)?;
-        let v = match typ {
-            3 => read_u16(tiff, e + 8, little)? as u32,
-            4 => read_u32(tiff, e + 8, little)?,
-            _ => continue,
-        };
-        match tag {
-            0x0100 => out.0 = v,
-            0x0101 => out.1 = v,
-            0x8769 => {
-                let sub = v as usize;
-                let sn = read_u16(tiff, sub, little)? as usize;
-                for j in 0..sn {
-                    let se = sub + 2 + j * 12;
-                    let st = read_u16(tiff, se, little)?;
-                    let sty = read_u16(tiff, se + 2, little)?;
-                    let sv = match sty {
-                        3 => read_u16(tiff, se + 8, little)? as u32,
-                        4 => read_u32(tiff, se + 8, little)?,
-                        _ => continue,
-                    };
-                    match st {
-                        0xa002 => out.0 = sv,
-                        0xa003 => out.1 = sv,
-                        _ => {}
-                    }
-                }
-            }
+    let Some(tiff) = app1.get_mut(base..) else { return ThumbnailUpdate::Absent };
+    let little = match tiff.get(0..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return ThumbnailUpdate::Absent,
+    };
+    let Some(ifd0) = read_u32(tiff, 4, little).map(|v| v as usize) else { return ThumbnailUpdate::Absent };
+    let Some(n0) = read_u16(tiff, ifd0, little).map(|v| v as usize) else { return ThumbnailUpdate::Absent };
+    let link_at = ifd0 + 2 + n0 * 12;
+    let ifd1 = match read_u32(tiff, link_at, little) {
+        Some(0) | None => return ThumbnailUpdate::Absent,
+        Some(v) => v as usize,
+    };
+    let unlink = |tiff: &mut [u8]| {
+        write_u32(tiff, link_at, 0, little);
+        ThumbnailUpdate::Removed
+    };
+    let Some(n1) = read_u16(tiff, ifd1, little).map(|v| v as usize) else { return unlink(tiff) };
+    let (mut offset, mut length_entry) = (None, None);
+    for i in 0..n1 {
+        let e = ifd1 + 2 + i * 12;
+        match (read_u16(tiff, e, little), read_u16(tiff, e + 2, little)) {
+            (Some(0x0201), Some(4)) => offset = read_u32(tiff, e + 8, little).map(|v| v as usize),
+            (Some(0x0202), Some(4)) => length_entry = Some(e),
+            (None, _) => break,
             _ => {}
         }
     }
-    Some(out)
+    let (Some(off), Some(len_e)) = (offset, length_entry) else { return unlink(tiff) };
+    let Some(cap) = read_u32(tiff, len_e + 8, little).map(|v| v as usize) else { return unlink(tiff) };
+    if off.checked_add(cap).is_none_or(|end| end > tiff.len()) || cap < 4 {
+        return unlink(tiff);
+    }
+    match encode(cap) {
+        Some(thumb) if thumb.len() <= cap => {
+            tiff[off..off + thumb.len()].copy_from_slice(&thumb);
+            tiff[off + thumb.len()..off + cap].fill(0);
+            write_u32(tiff, len_e + 8, thumb.len() as u32, little);
+            ThumbnailUpdate::Replaced
+        }
+        _ => unlink(tiff),
+    }
+}
+
+/// Pixel-dimension tags of an EXIF block: IFD0 ImageWidth/ImageLength, with
+/// ExifIFD PixelX/YDimension taking precedence. `None` when neither is present.
+pub fn exif_raw_dimensions(app1: &[u8]) -> Option<(u32, u32)> {
+    let base = if app1.starts_with(crate::jpeg::EXIF_PREFIX) { 6 } else { 0 };
+    let tiff = app1.get(base..)?;
+    let little = match tiff.get(0..2)? { b"II" => true, b"MM" => false, _ => return None };
+    let ifd0 = read_u32(tiff, 4, little)? as usize;
+    let (mut w, mut h) = (None, None);
+    let mut exif_ifd = None;
+    scan_ifd(tiff, ifd0, little, |tag, v| match tag {
+        0x0100 => w = Some(v),
+        0x0101 => h = Some(v),
+        0x8769 => exif_ifd = Some(v as usize),
+        _ => {}
+    });
+    if let Some(sub) = exif_ifd {
+        scan_ifd(tiff, sub, little, |tag, v| match tag {
+            0xa002 => w = Some(v),
+            0xa003 => h = Some(v),
+            _ => {}
+        });
+    }
+    Some((w?, h?))
+}
+
+/// Visit SHORT/LONG single-value entries of one IFD.
+fn scan_ifd(tiff: &[u8], off: usize, little: bool, mut visit: impl FnMut(u16, u32)) {
+    let Some(n) = read_u16(tiff, off, little) else { return };
+    for i in 0..n as usize {
+        let e = off + 2 + i * 12;
+        let (Some(tag), Some(typ)) = (read_u16(tiff, e, little), read_u16(tiff, e + 2, little)) else { return };
+        let v = match typ {
+            3 => read_u16(tiff, e + 8, little).map(u32::from),
+            4 => read_u32(tiff, e + 8, little),
+            _ => None,
+        };
+        if let Some(v) = v {
+            visit(tag, v);
+        }
+    }
 }

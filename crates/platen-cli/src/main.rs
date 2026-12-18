@@ -4,10 +4,10 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use platen_core::batch::{plan_jobs, run_batch};
+use platen_core::batch::{plan_jobs, run_batch, variant_specs};
 use platen_core::image::{encode_jpeg, RgbImage};
 use platen_core::preview::{display_image_from_bytes, render_preview, render_thumbnail, DISPLAY_BASE_LONG_EDGE, PREVIEW_SHEET_WIDTH};
-use platen_core::render::render_file;
+use platen_core::render::{render_file, write_atomic};
 use platen_core::source::{list_photos, natural_cmp, PhotoSource};
 use platen_core::verify::verify_export;
 use platen_core::{FrameOptions, FrameStyle, MatSurface};
@@ -120,9 +120,13 @@ enum Command {
         no_hairline: bool,
         #[arg(long)]
         no_caption: bool,
+        /// Plate number of the first input; later inputs count up in natural
+        /// file order, like the app's filmstrip.
+        #[arg(long, default_value_t = 1)]
+        plate: u32,
         #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: u8,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=64))]
         jobs: Option<usize>,
         #[arg(long)]
         manifest: Option<PathBuf>,
@@ -153,11 +157,11 @@ enum Command {
         dir: PathBuf,
         #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: u8,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=64))]
         jobs: Option<usize>,
         #[arg(long)]
         out_dir: Option<PathBuf>,
-        #[arg(long, default_value = "paper")]
+        #[arg(long, value_enum, default_value = "paper")]
         surface: SurfaceArg,
         #[arg(long, value_enum, default_value = "colophon")]
         style: StyleArg,
@@ -199,12 +203,7 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 fn write_preview_jpeg(path: &Path, img: &RgbImage, quality: u8) -> Result<()> {
     let data = encode_jpeg(&img.pixels, img.width, img.height, quality, turbojpeg::Subsamp::None)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    std::fs::write(path, data)?;
+    write_atomic(path, &data)?;
     Ok(())
 }
 
@@ -224,6 +223,9 @@ fn cmd_inspect(paths: &[PathBuf], as_json: bool) -> Result<()> {
                 "icc_bytes": src.icc.as_ref().map(|p| p.raw().len()),
                 "icc_chunks": src.jpeg.icc_chunks,
                 "has_exif": src.exif_app1.is_some(),
+                "export_color": src.export_color().map(|c| c.describe()).map_err(|e| e.to_string()),
+                "carried_segments": src.jpeg.extra_segments.len(),
+                "dropped_segments": src.jpeg.dropped_segments,
                 "jfif_density": src.jpeg.jfif_density,
                 "metadata": src.metadata,
             }));
@@ -233,7 +235,7 @@ fn cmd_inspect(paths: &[PathBuf], as_json: bool) -> Result<()> {
         for path in &files {
             let src = PhotoSource::from_path(path)?;
             let m = &src.metadata;
-            let (w, h) = m.oriented_dimensions();
+            let (w, h) = src.display_size();
             println!("{}", path.display());
             println!("  {} × {}  ({:.1} MP, {})", w, h, m.megapixels(), m.aspect_label());
             println!("  camera   : {}", m.camera_and_lens_line().unwrap_or_else(|| "—".into()));
@@ -242,6 +244,13 @@ fn cmd_inspect(paths: &[PathBuf], as_json: bool) -> Result<()> {
             println!("  artist   : {} / {}", m.artist.as_deref().unwrap_or("—"), m.copyright.as_deref().unwrap_or("—"));
             println!("  ICC      : {} ({} bytes, {} chunk(s))", src.icc.as_ref().map(|p| p.description()).unwrap_or("none"), src.icc.as_ref().map(|p| p.raw().len()).unwrap_or(0), src.jpeg.icc_chunks);
             println!("  EXIF     : {}  software: {}  serial: {}", if src.exif_app1.is_some() { "present" } else { "absent" }, m.software.as_deref().unwrap_or("—"), m.serial.as_deref().unwrap_or("—"));
+            match src.export_color() {
+                Ok(c) => println!("  export   : {}", c.describe()),
+                Err(e) => println!("  export   : unsupported — {e}"),
+            }
+            if !src.jpeg.dropped_segments.is_empty() {
+                println!("  dropped  : {}", src.jpeg.dropped_segments.join(", "));
+            }
             if let Some(film) = &m.film_simulation {
                 println!("  film sim : {}{}{}{}", film, m.grain.as_ref().map(|g| format!(" · grain {g}")).unwrap_or_default(), m.color_chrome.as_ref().map(|g| format!(" · color chrome {g}")).unwrap_or_default(), m.color_chrome_fx_blue.as_ref().map(|g| format!(" · FX blue {g}")).unwrap_or_default());
             }
@@ -252,8 +261,8 @@ fn cmd_inspect(paths: &[PathBuf], as_json: bool) -> Result<()> {
 
 fn cmd_preview(input: &Path, output: &Path, opts: &FrameOptions, width: u32, quality: u8) -> Result<()> {
     let t0 = Instant::now();
-    let src = PhotoSource::from_path(input)?;
     let bytes = std::fs::read(input)?;
+    let src = PhotoSource::from_bytes(input, &bytes)?;
     let base = display_image_from_bytes(&bytes, src.icc.as_ref(), src.metadata.orientation, DISPLAY_BASE_LONG_EDGE)?;
     let t_base = t0.elapsed().as_secs_f64() * 1000.0;
     let t1 = Instant::now();
@@ -298,6 +307,7 @@ fn cmd_render(input: &Path, output: &Path, opts: &FrameOptions, quality: u8, as_
 }
 
 fn build_variants(surface: SurfaceArg, style: StyleArg, all_surfaces: bool, all_styles: bool, no_hairline: bool, no_caption: bool) -> Vec<FrameOptions> {
+    // Plates are assigned per input by `variant_specs`.
     let surfaces: Vec<MatSurface> = if all_surfaces { MatSurface::ALL.to_vec() } else { vec![surface.to_surface()] };
     let styles: Vec<FrameStyle> = if all_styles { FrameStyle::ALL.to_vec() } else { vec![style.to_style()] };
     let mut out = Vec::new();
@@ -309,25 +319,25 @@ fn build_variants(surface: SurfaceArg, style: StyleArg, all_surfaces: bool, all_
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmd_batch(
-    inputs: &[PathBuf],
-    out_dir: &Path,
-    opts: &FrameOptions,
-    variants: &[FrameOptions],
+struct BatchArgs<'a> {
+    inputs: &'a [PathBuf],
+    out_dir: &'a Path,
+    variants: Vec<FrameOptions>,
+    first_plate: u32,
     quality: u8,
     jobs: Option<usize>,
-    manifest: Option<&Path>,
+    manifest: Option<&'a Path>,
     quiet: bool,
-) -> Result<()> {
+}
+
+fn cmd_batch(args: BatchArgs) -> Result<()> {
+    let BatchArgs { inputs, out_dir, variants, first_plate, quality, jobs, manifest, quiet } = args;
     let files = expand_inputs(inputs)?;
     if files.is_empty() {
         bail!("no input photos found");
     }
-    let files: Vec<PathBuf> = files.into_iter().filter(|f| f.is_file()).collect();
     let workers = jobs.unwrap_or_else(default_workers);
-    let batch_jobs = plan_jobs(&files, out_dir, variants, None);
-    let _ = opts;
+    let batch_jobs = plan_jobs(&variant_specs(&files, &variants, first_plate), out_dir);
     let summary = run_batch(
         batch_jobs,
         quality,
@@ -335,12 +345,7 @@ fn cmd_batch(
         if quiet { None } else { Some(|p: platen_core::BatchProgress| eprintln!("  [{}/{}] {} {} ({:.0} ms)", p.done, p.total, if p.ok { "ok" } else { "FAILED" }, p.label, p.elapsed_ms)) },
     )?;
     if let Some(path) = manifest {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        std::fs::write(path, serde_json::to_string_pretty(&summary)?)?;
+        write_atomic(path, serde_json::to_string_pretty(&summary)?.as_bytes())?;
     }
     println!(
         "batch: {}/{} succeeded · {:.2} s wall · {} workers · {:.1} MB total · peak RSS {:.0} MB · {:.2} s/photo effective",
@@ -374,6 +379,9 @@ fn cmd_bench(dir: &Path, quality: u8, jobs: Option<usize>, out_dir: Option<&Path
     }
     let t = Instant::now();
     let sources: Vec<PhotoSource> = files.iter().filter_map(|p| PhotoSource::from_path(p).ok()).collect();
+    if sources.is_empty() {
+        bail!("no readable JPEG photos in {}", dir.display());
+    }
     let import_ms = t.elapsed().as_secs_f64() * 1000.0;
 
     let workers = jobs.unwrap_or_else(default_workers);
@@ -389,19 +397,15 @@ fn cmd_bench(dir: &Path, quality: u8, jobs: Option<usize>, out_dir: Option<&Path
 
     // Preview pipeline benchmark across every photo and a 3-surface × 3-style matrix
     // for the largest photo.
-    let Some(biggest) = sources.iter().max_by_key(|s| s.metadata.width as u64 * s.metadata.height as u64).cloned() else {
-        bail!("no readable JPEG photos in {}", dir.display());
-    };
+    let biggest = sources.iter().max_by_key(|s| s.metadata.width as u64 * s.metadata.height as u64).cloned().expect("sources is non-empty");
     let bytes = std::fs::read(&biggest.path)?;
     let mut base_times = Vec::new();
-    let mut base = None;
+    let mut base = RgbImage::new(1, 1);
     for _ in 0..3 {
         let t = Instant::now();
-        let img = display_image_from_bytes(&bytes, biggest.icc.as_ref(), biggest.metadata.orientation, DISPLAY_BASE_LONG_EDGE)?;
+        base = display_image_from_bytes(&bytes, biggest.icc.as_ref(), biggest.metadata.orientation, DISPLAY_BASE_LONG_EDGE)?;
         base_times.push(t.elapsed().as_secs_f64() * 1000.0);
-        base = Some(img);
     }
-    let base = base.unwrap();
     let mut compose_times = Vec::new();
     let mut preview_combos = Vec::new();
     for surface in MatSurface::ALL {
@@ -421,10 +425,10 @@ fn cmd_bench(dir: &Path, quality: u8, jobs: Option<usize>, out_dir: Option<&Path
     std::fs::create_dir_all(&single_out_dir)?;
     let single_path = platen_core::render::default_output_path(&single_out_dir, &biggest.path, opts);
     let single = render_file(&biggest.path, &single_path, opts, quality)?;
-    let single_mb_s = single.output_megapixels() / (single.total_ms / 1000.0);
+    let single_mb_s = single.output_megapixels / (single.total_ms / 1000.0);
 
     // Batch export of every file.
-    let batch_jobs = plan_jobs(&files, &single_out_dir.join("batch"), &[opts.clone()], None);
+    let batch_jobs = plan_jobs(&variant_specs(&files, std::slice::from_ref(opts), 1), &single_out_dir.join("batch"));
     let batch = run_batch(batch_jobs, quality, workers, None::<fn(platen_core::BatchProgress)>)?;
 
     let result = json!({
@@ -466,11 +470,16 @@ fn main() -> Result<()> {
             let opts = base_options(*surface, *style, *no_hairline, *no_caption, *plate);
             cmd_render(input, output, &opts, *quality, *json)
         }
-        Command::Batch { inputs, out_dir, surface, style, all_surfaces, all_styles, no_hairline, no_caption, quality, jobs, manifest, quiet } => {
-            let variants = build_variants(*surface, *style, *all_surfaces, *all_styles, *no_hairline, *no_caption);
-            let opts = base_options(*surface, *style, *no_hairline, *no_caption, 1);
-            cmd_batch(inputs, out_dir, &opts, &variants, *quality, *jobs, manifest.as_deref(), *quiet)
-        }
+        Command::Batch { inputs, out_dir, surface, style, all_surfaces, all_styles, no_hairline, no_caption, plate, quality, jobs, manifest, quiet } => cmd_batch(BatchArgs {
+            inputs,
+            out_dir,
+            variants: build_variants(*surface, *style, *all_surfaces, *all_styles, *no_hairline, *no_caption),
+            first_plate: *plate,
+            quality: *quality,
+            jobs: *jobs,
+            manifest: manifest.as_deref(),
+            quiet: *quiet,
+        }),
         Command::Verify { input, output, surface, style, no_hairline, no_caption, plate, pixels, json } => {
             let opts = base_options(*surface, *style, *no_hairline, *no_caption, *plate);
             let report = verify_export(input, output, &opts, *pixels)?;
@@ -492,14 +501,5 @@ fn main() -> Result<()> {
             let opts = FrameOptions::new().with_surface(surface.to_surface()).with_style(style.to_style());
             cmd_bench(dir, *quality, *jobs, out_dir.as_deref(), &opts, *json)
         }
-    }
-}
-
-trait ReportExt {
-    fn output_megapixels(&self) -> f64;
-}
-impl ReportExt for platen_core::RenderReport {
-    fn output_megapixels(&self) -> f64 {
-        self.output_megapixels
     }
 }

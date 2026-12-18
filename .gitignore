@@ -1,0 +1,8 @@
+target/
+exports/
+dist/
+.DS_Store
+platen_exif_raw.csv
+platen_exif_err.txt
+test/
+.commandcode/

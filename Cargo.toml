@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = ["crates/platen-core", "crates/platen-cli", "crates/platen-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Platen"]
+
+[workspace.dependencies]
+platen-core = { path = "crates/platen-core" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1.12"
+clap = { version = "4", features = ["derive"] }
+turbojpeg = { version = "1.6", default-features = false, features = ["cmake", "require-simd"] }
+kamadak-exif = "0.6"
+lcms2 = "6.3"
+rustybuzz = "0.20"
+swash = "0.2"
+fontdb = "0.24"
+fast_image_resize = "6.2"
+
+[profile.dev]
+opt-level = 1
+debug = "limited"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Local compatibility patches for gpui 0.3.0's proc-macro crates: they call
+# `str::trim_prefix`, which the Rust 1.99 toolchain here gates as unstable.
+# The only change is `strip_prefix(' ').unwrap_or(line)`, with identical behavior.
+[patch.crates-io]
+gpui-macros = { path = "vendor/gpui-macros" }
+gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
+gpui = { path = "vendor/gpui" }

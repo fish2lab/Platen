@@ -1,0 +1,23 @@
+[package]
+name = "platen-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "platen-app"
+path = "src/main.rs"
+
+[features]
+default = []
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+platen-core.workspace = true
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+image = { version = "0.25", default-features = false }
+smallvec = "1"

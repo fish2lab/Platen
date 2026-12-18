@@ -1,0 +1,573 @@
+use serde::{Deserialize, Serialize};
+
+use crate::exif_meta::PhotoMetadata;
+
+/// Mat / paper surfaces. Colors are defined in sRGB as design tokens and are
+/// converted into the source photo's ICC profile at export time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatSurface {
+    ArchivalPaper,
+    CottonRag,
+    DarkroomCharcoal,
+}
+
+impl MatSurface {
+    pub const ALL: [MatSurface; 3] = [MatSurface::ArchivalPaper, MatSurface::CottonRag, MatSurface::DarkroomCharcoal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MatSurface::ArchivalPaper => "档案纸白",
+            MatSurface::CottonRag => "棉浆暖白",
+            MatSurface::DarkroomCharcoal => "暗房炭黑",
+        }
+    }
+
+    pub fn english_label(self) -> &'static str {
+        match self {
+            MatSurface::ArchivalPaper => "Archival Paper",
+            MatSurface::CottonRag => "Cotton Rag",
+            MatSurface::DarkroomCharcoal => "Darkroom Charcoal",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            MatSurface::ArchivalPaper => "paper",
+            MatSurface::CottonRag => "rag",
+            MatSurface::DarkroomCharcoal => "darkroom",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "paper" | "archival" | "archival-paper" | "archival_paper" => Some(MatSurface::ArchivalPaper),
+            "rag" | "cotton" | "cotton-rag" | "cotton_rag" => Some(MatSurface::CottonRag),
+            "darkroom" | "charcoal" | "dark" | "darkroom-charcoal" | "darkroom_charcoal" => Some(MatSurface::DarkroomCharcoal),
+            _ => None,
+        }
+    }
+
+    pub fn is_dark(self) -> bool {
+        matches!(self, MatSurface::DarkroomCharcoal)
+    }
+
+    pub fn palette(self) -> Palette {
+        match self {
+            MatSurface::ArchivalPaper => Palette {
+                background: [0xF8, 0xF6, 0xF1],
+                ink: [0x1D, 0x1C, 0x19],
+                muted: [0x6E, 0x69, 0x60],
+                hairline: [0x9C, 0x95, 0x89],
+            },
+            MatSurface::CottonRag => Palette {
+                background: [0xFA, 0xF8, 0xF4],
+                ink: [0x21, 0x1F, 0x1B],
+                muted: [0x76, 0x70, 0x66],
+                hairline: [0xAA, 0xA2, 0x95],
+            },
+            MatSurface::DarkroomCharcoal => Palette {
+                background: [0x15, 0x15, 0x14],
+                ink: [0xEC, 0xE7, 0xDD],
+                muted: [0x9A, 0x94, 0x88],
+                hairline: [0x4C, 0x48, 0x42],
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub background: [u8; 3],
+    pub ink: [u8; 3],
+    pub muted: [u8; 3],
+    pub hairline: [u8; 3],
+}
+
+/// Colophon layout families. Each adapts margins and caption hierarchy to the
+/// photo's aspect ratio (classic 4:3 / 5:4, square, portrait, panorama).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameStyle {
+    /// Bottom-weighted gallery mat with a serif plate number and two aligned metadata columns.
+    Colophon,
+    /// Tighter editorial folio: larger plate, hairline rule and one tracked caption row.
+    Folio,
+    /// Centered museum mount with a stacked, centered label.
+    Museum,
+}
+
+impl FrameStyle {
+    pub const ALL: [FrameStyle; 3] = [FrameStyle::Colophon, FrameStyle::Folio, FrameStyle::Museum];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameStyle::Colophon => "题注",
+            FrameStyle::Folio => "画册",
+            FrameStyle::Museum => "美术馆",
+        }
+    }
+
+    pub fn english_label(self) -> &'static str {
+        match self {
+            FrameStyle::Colophon => "Colophon",
+            FrameStyle::Folio => "Folio",
+            FrameStyle::Museum => "Museum",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            FrameStyle::Colophon => "colophon",
+            FrameStyle::Folio => "folio",
+            FrameStyle::Museum => "museum",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "colophon" => Some(FrameStyle::Colophon),
+            "folio" | "editorial" => Some(FrameStyle::Folio),
+            "museum" | "gallery" => Some(FrameStyle::Museum),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrameOptions {
+    pub surface: MatSurface,
+    pub style: FrameStyle,
+    pub hairline: bool,
+    pub caption: bool,
+    /// 1-based plate number shown in the colophon.
+    pub plate: u32,
+}
+
+impl Default for FrameOptions {
+    fn default() -> Self {
+        Self { surface: MatSurface::ArchivalPaper, style: FrameStyle::Colophon, hairline: true, caption: true, plate: 1 }
+    }
+}
+
+impl FrameOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_surface(mut self, surface: MatSurface) -> Self {
+        self.surface = surface;
+        self
+    }
+    pub fn with_style(mut self, style: FrameStyle) -> Self {
+        self.style = style;
+        self
+    }
+    pub fn with_hairline(mut self, hairline: bool) -> Self {
+        self.hairline = hairline;
+        self
+    }
+    pub fn with_caption(mut self, caption: bool) -> Self {
+        self.caption = caption;
+        self
+    }
+    pub fn with_plate(mut self, plate: u32) -> Self {
+        self.plate = plate.max(1);
+        self
+    }
+    pub fn sanitized(mut self) -> Self {
+        self.plate = self.plate.max(1);
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+    pub fn expanded(&self, by: f32) -> Self {
+        Self { x: self.x - by, y: self.y - by, w: self.w + by * 2.0, h: self.h + by * 2.0 }
+    }
+    pub fn scaled(&self, s: f32) -> Self {
+        Self { x: self.x * s, y: self.y * s, w: self.w * s, h: self.h * s }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorRole {
+    Ink,
+    Muted,
+    Hairline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontRole {
+    Serif,
+    SerifItalic,
+    Sans,
+    SansMedium,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextRun {
+    pub text: String,
+    pub font: FontRole,
+    pub size: f32,
+    pub tracking_em: f32,
+    pub color: ColorRole,
+    pub align: TextAlign,
+    /// Left, center or right anchor depending on `align`.
+    pub x: f32,
+    /// Baseline y coordinate.
+    pub baseline: f32,
+    /// If set, the renderer shrinks size and tracking (down to 80%) to fit.
+    pub fit_width: Option<f32>,
+}
+
+impl TextRun {
+    pub fn scaled(&self, s: f32) -> Self {
+        Self {
+            size: self.size * s,
+            x: self.x * s,
+            baseline: self.baseline * s,
+            fit_width: self.fit_width.map(|w| w * s),
+            ..self.clone()
+        }
+    }
+}
+
+/// Complete resolution-independent composition plan for one framed photo.
+#[derive(Clone, Debug)]
+pub struct LayoutPlan {
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub photo: Rect,
+    /// Keyline rectangle around the photo (Colophon / Museum).
+    pub keyline: Option<Rect>,
+    /// Horizontal hairline rule under the photo (Folio).
+    pub rule: Option<Rect>,
+    /// Stroke width of keyline / rule in output pixels.
+    pub hairline_width: f32,
+    pub runs: Vec<TextRun>,
+    pub style: FrameStyle,
+    pub surface: MatSurface,
+    /// Typography scale unit, useful for inspection and tests.
+    pub unit: f32,
+}
+
+impl LayoutPlan {
+    pub fn scaled(&self, scale: f32) -> Self {
+        Self {
+            canvas_w: ((self.canvas_w as f32 * scale).round() as u32).max(1),
+            canvas_h: ((self.canvas_h as f32 * scale).round() as u32).max(1),
+            photo: self.photo.scaled(scale),
+            keyline: self.keyline.map(|r| r.scaled(scale)),
+            rule: self.rule.map(|r| r.scaled(scale)),
+            hairline_width: (self.hairline_width * scale).max(1.0),
+            runs: self.runs.iter().map(|r| r.scaled(scale)).collect(),
+            style: self.style,
+            surface: self.surface,
+            unit: self.unit * scale,
+        }
+    }
+}
+
+fn round_even(v: f32) -> u32 {
+    let n = v.max(2.0).round() as u32;
+    n + (n & 1)
+}
+
+fn plate_label(plate: u32) -> String {
+    format!("No. {:02}", plate.max(1))
+}
+
+/// Build a full-resolution layout plan from photo metadata and options.
+pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
+    let opts = opts.clone().sanitized();
+    let (iw, ih) = meta.oriented_dimensions();
+    let w = iw as f32;
+    let h = ih as f32;
+    let ar = if h > 0.0 { w / h } else { 4.0 / 3.0 };
+    let panorama = ar >= 2.15;
+    let portrait = ar <= 0.88;
+    let square = !panorama && !portrait && ar < 1.15;
+
+    let surface = opts.surface;
+    let style = opts.style;
+    let caption = opts.caption;
+    let plate = opts.plate.max(1);
+
+    let (side_frac, top_frac) = match style {
+        FrameStyle::Colophon => {
+            if panorama {
+                (0.060, 0.078)
+            } else if portrait {
+                (0.085, 0.070)
+            } else if square {
+                (0.078, 0.070)
+            } else {
+                (0.072, 0.062)
+            }
+        }
+        FrameStyle::Folio => {
+            if panorama {
+                (0.048, 0.068)
+            } else if portrait {
+                (0.058, 0.060)
+            } else if square {
+                (0.062, 0.060)
+            } else {
+                (0.058, 0.058)
+            }
+        }
+        FrameStyle::Museum => {
+            if panorama {
+                (0.070, 0.080)
+            } else if portrait {
+                (0.078, 0.070)
+            } else if square {
+                (0.086, 0.072)
+            } else {
+                (0.082, 0.072)
+            }
+        }
+    };
+
+    let wc = round_even(w / (1.0 - 2.0 * side_frac));
+    let side = ((wc - iw) / 2) as f32;
+    let u = wc as f32 / 13600.0;
+    let top = (wc as f32 * top_frac).round().max(8.0) as u32;
+    let photo_x = side.round();
+    let photo_y = top as f32;
+    let photo = Rect { x: photo_x, y: photo_y, w, h };
+    let right = photo.right();
+    let photo_bottom = photo.bottom();
+    let center_x = photo_x + w * 0.5;
+
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut keyline: Option<Rect> = None;
+    let mut rule: Option<Rect> = None;
+    let hairline_width = (3.0 * u).round().max(2.0);
+
+    let hc_f: f32;
+
+    match style {
+        FrameStyle::Colophon => {
+            if caption {
+                let gap = (wc as f32 * if panorama { 0.050 } else { 0.040 }).round() as u32;
+                let bottom_margin = (wc as f32 * if panorama { 0.066 } else { 0.058 }).round() as u32;
+                let plate_size = 236.0 * u;
+                let date_size = 84.0 * u;
+                let camera_size = 108.0 * u;
+                let exposure_size = 92.0 * u;
+                let row_gap = 150.0 * u;
+                let top_pad = 170.0 * u;
+                let b1 = (photo_bottom + gap as f32 + top_pad).round();
+                let b2 = (b1 + row_gap).round();
+                hc_f = (b2 + 28.0 * u + bottom_margin as f32).ceil();
+
+                runs.push(TextRun {
+                    text: plate_label(plate),
+                    font: FontRole::Serif,
+                    size: plate_size,
+                    tracking_em: 0.005,
+                    color: ColorRole::Ink,
+                    align: TextAlign::Left,
+                    x: photo_x,
+                    baseline: b1,
+                    fit_width: Some(w * 0.42),
+                });
+                if let Some(date) = meta.date_line() {
+                    runs.push(TextRun {
+                        text: date,
+                        font: FontRole::SansMedium,
+                        size: date_size,
+                        tracking_em: 0.22,
+                        color: ColorRole::Muted,
+                        align: TextAlign::Left,
+                        x: photo_x + 4.0 * u,
+                        baseline: b2,
+                        fit_width: Some(w * 0.40),
+                    });
+                }
+                if let Some(cam) = meta.camera_and_lens_line() {
+                    runs.push(TextRun {
+                        text: cam,
+                        font: FontRole::SansMedium,
+                        size: camera_size,
+                        tracking_em: 0.14,
+                        color: ColorRole::Ink,
+                        align: TextAlign::Right,
+                        x: right,
+                        baseline: b1,
+                        fit_width: Some(w * 0.54),
+                    });
+                }
+                if let Some(exp) = meta.exposure_line() {
+                    runs.push(TextRun {
+                        text: exp,
+                        font: FontRole::Sans,
+                        size: exposure_size,
+                        tracking_em: 0.17,
+                        color: ColorRole::Muted,
+                        align: TextAlign::Right,
+                        x: right,
+                        baseline: b2,
+                        fit_width: Some(w * 0.54),
+                    });
+                }
+            } else {
+                hc_f = top as f32 + h + (top as f32 * 1.16).round();
+            }
+            if opts.hairline {
+                let gap = (wc as f32 * 0.0020).round().max(8.0) * u.max(0.75);
+                keyline = Some(photo.expanded(gap));
+            }
+        }
+        FrameStyle::Folio => {
+            if caption {
+                let gap_rule = (wc as f32 * if panorama { 0.036 } else { 0.026 }).round() as u32;
+                let rule_y = photo_bottom + gap_rule as f32;
+                let text_size = 98.0 * u;
+                let tech_size = 92.0 * u;
+                let baseline = (rule_y + (wc as f32 * if panorama { 0.022 } else { 0.018 }).round() + text_size * 0.74).round();
+                let bottom_margin = (wc as f32 * if panorama { 0.060 } else { 0.054 }).round();
+                hc_f = baseline + text_size * 0.26 + bottom_margin;
+
+                let mut left_parts: Vec<String> = vec![format!("{:02}", plate)];
+                if let Some(d) = meta.date_short() {
+                    left_parts.push(d);
+                }
+                if let Some(c) = meta.camera_line() {
+                    left_parts.push(c);
+                }
+                if let Some(l) = meta.lens_line() {
+                    left_parts.push(l);
+                }
+                runs.push(TextRun {
+                    text: left_parts.join("  ·  "),
+                    font: FontRole::SansMedium,
+                    size: text_size,
+                    tracking_em: 0.13,
+                    color: ColorRole::Ink,
+                    align: TextAlign::Left,
+                    x: photo_x,
+                    baseline,
+                    fit_width: Some(w * 0.63),
+                });
+                if let Some(exp) = meta.exposure_line() {
+                    runs.push(TextRun {
+                        text: exp,
+                        font: FontRole::Sans,
+                        size: tech_size,
+                        tracking_em: 0.14,
+                        color: ColorRole::Muted,
+                        align: TextAlign::Right,
+                        x: right,
+                        baseline,
+                        fit_width: Some(w * 0.32),
+                    });
+                }
+                if opts.hairline {
+                    rule = Some(Rect { x: photo_x, y: rule_y, w, h: hairline_width });
+                }
+            } else {
+                hc_f = top as f32 + h + (top as f32 * 1.14).round();
+            }
+        }
+        FrameStyle::Museum => {
+            if caption {
+                let gap = (wc as f32 * if panorama { 0.052 } else { 0.046 }).round() as u32;
+                let plate_size = 188.0 * u;
+                let camera_size = 84.0 * u;
+                let info_size = 76.0 * u;
+                let b1 = (photo_bottom + gap as f32 + plate_size * 0.72).round();
+                let b2 = (b1 + 116.0 * u).round();
+                let b3 = (b2 + 104.0 * u).round();
+                let bottom_margin = (wc as f32 * 0.070).round();
+                hc_f = b3 + 28.0 * u + bottom_margin;
+
+                runs.push(TextRun {
+                    text: plate_label(plate),
+                    font: FontRole::Serif,
+                    size: plate_size,
+                    tracking_em: 0.01,
+                    color: ColorRole::Ink,
+                    align: TextAlign::Center,
+                    x: center_x,
+                    baseline: b1,
+                    fit_width: Some(w * 0.5),
+                });
+                if let Some(cam) = meta.camera_and_lens_line() {
+                    runs.push(TextRun {
+                        text: cam,
+                        font: FontRole::SansMedium,
+                        size: camera_size,
+                        tracking_em: 0.16,
+                        color: ColorRole::Ink,
+                        align: TextAlign::Center,
+                        x: center_x,
+                        baseline: b2,
+                        fit_width: Some(w * 0.86),
+                    });
+                }
+                let mut info_parts: Vec<String> = Vec::new();
+                if let Some(d) = meta.date_line() {
+                    info_parts.push(d);
+                }
+                if let Some(e) = meta.exposure_line() {
+                    info_parts.push(e);
+                }
+                if !info_parts.is_empty() {
+                    runs.push(TextRun {
+                        text: info_parts.join("  ·  "),
+                        font: FontRole::Sans,
+                        size: info_size,
+                        tracking_em: 0.16,
+                        color: ColorRole::Muted,
+                        align: TextAlign::Center,
+                        x: center_x,
+                        baseline: b3,
+                        fit_width: Some(w * 0.92),
+                    });
+                }
+            } else {
+                hc_f = (top + ih + top) as f32;
+            }
+            if opts.hairline {
+                let gap = (wc as f32 * 0.0022).round().max(8.0) * u.max(0.75);
+                keyline = Some(photo.expanded(gap));
+            }
+        }
+    }
+
+    LayoutPlan {
+        canvas_w: wc,
+        canvas_h: round_even(hc_f),
+        photo,
+        keyline,
+        rule,
+        hairline_width,
+        runs,
+        style,
+        surface,
+        unit: u,
+    }
+}

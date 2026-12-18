@@ -52,6 +52,27 @@ pub fn render_preview(base_srgb: &RgbImage, meta: &PhotoMetadata, opts: &FrameOp
     compose_plan(&plan, &photo, palette, 1)
 }
 
+/// Compose an empty framed sheet (mat, keyline, captions, signature) with a
+/// neutral placeholder tile where the photo will appear. Used as the
+/// zero-latency first paint while the thumbnail or preview decodes.
+pub fn render_placeholder_preview(meta: &PhotoMetadata, opts: &FrameOptions, sheet_width: u32) -> Result<RgbImage> {
+    let sheet_width = sheet_width.max(2);
+    let full = build_layout(meta, opts);
+    let scale = (sheet_width as f32 / full.canvas_w as f32).min(1.0);
+    let plan = full.scaled(scale);
+    let pw = plan.photo.w.round().max(1.0) as u32;
+    let ph = plan.photo.h.round().max(1.0) as u32;
+    let p = opts.surface.palette();
+    let palette = ResolvedPalette { background: p.background, ink: p.ink, muted: p.muted, hairline: p.hairline };
+    let mix = |a: u8, b: u8| ((a as u16 * 90 + b as u16 * 10 + 50) / 100) as u8;
+    let tile = [mix(p.background[0], p.ink[0]), mix(p.background[1], p.ink[1]), mix(p.background[2], p.ink[2])];
+    let mut photo = RgbImage::new(pw, ph);
+    for px in photo.pixels.as_chunks_mut::<3>().0 {
+        *px = tile;
+    }
+    compose_plan(&plan, &photo, palette, 1)
+}
+
 /// Fast filmstrip thumbnail in sRGB.
 pub fn render_thumbnail(data: &[u8], icc: Option<&IccProfile>, orientation: u16) -> Result<RgbImage> {
     display_image_from_bytes(data, icc, orientation, THUMB_LONG_EDGE)

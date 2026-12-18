@@ -21,6 +21,7 @@ pub const PAPER: u32 = 0xF2EDE3;
 pub const PAPER_HOVER: u32 = 0xFBF7EF;
 pub const PAPER_INK: u32 = 0x181714;
 pub const PAPER_INK_SOFT: u32 = 0x79736A;
+pub const PAPER_LINE: u32 = 0xDDD5C7;
 pub const SWITCH_OFF: u32 = 0x3B3730;
 pub const DANGER: u32 = 0xD98D7D;
 

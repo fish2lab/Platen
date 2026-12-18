@@ -23,6 +23,7 @@ rustybuzz = "0.20"
 swash = "0.2"
 fontdb = "0.24"
 fast_image_resize = "6.2"
+resvg = { version = "0.49", default-features = false }
 
 [profile.dev]
 opt-level = 1

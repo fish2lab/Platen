@@ -41,6 +41,25 @@ impl RgbImage {
         }
         out
     }
+
+    /// Convert into BGRA in place, growing the buffer to 4 bytes per pixel.
+    /// Viewer frames (up to 100 MP at 100%) then hold only one buffer instead
+    /// of an RGB image plus a separate BGRA copy.
+    pub fn into_bgra(mut self) -> Vec<u8> {
+        let n = self.width as usize * self.height as usize;
+        self.pixels.resize(n * 4, 0);
+        for i in (0..n).rev() {
+            let r = self.pixels[i * 3];
+            let g = self.pixels[i * 3 + 1];
+            let b = self.pixels[i * 3 + 2];
+            let at = i * 4;
+            self.pixels[at] = b;
+            self.pixels[at + 1] = g;
+            self.pixels[at + 2] = r;
+            self.pixels[at + 3] = 255;
+        }
+        self.pixels
+    }
 }
 
 /// Reject codestreams that cannot be decoded to RGB with a clear message

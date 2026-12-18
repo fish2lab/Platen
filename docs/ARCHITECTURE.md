@@ -12,7 +12,7 @@ Platen 是一个仅面向 macOS 的原生摄影装裱（matting / framing）与 
 | `crates/platen-cli` | 二进制 `platen`（`crates/platen-cli/src/main.rs`） | 命令行验证杠杆：inspect / preview / render / batch / verify / bench |
 | `crates/platen-app` | 二进制 `platen-app`（`crates/platen-app/src/main.rs`） | 基于 GPUI（`gpui-kit 1.0.0`）的 macOS 桌面应用 |
 
-关键第三方依赖（根 `Cargo.toml` `[workspace.dependencies]`）：`turbojpeg 1.6`（cmake、require-simd，JPEG 解码/编码）、`kamadak-exif 0.6`、`lcms2 6.3`（ICC 变换）、`rustybuzz 0.20`（字形 shaping）、`swash 0.2`（轮廓栅格化）、`fontdb 0.24`（系统字体发现）、`fast_image_resize 6.2`（SIMD resize）、`rayon 1.12`、`clap 4`、`serde/serde_json`、`anyhow/thiserror`。`platen-core` 另依赖 `libc`（`getrusage` 峰值 RSS）。`platen-app` 依赖 `gpui-kit 1.0.0`（features: `gpui-pre`, `component`, `assets`）与 `image 0.25`（仅用于构造 GPUI 的 `RenderImage` 帧缓冲）。
+关键第三方依赖（根 `Cargo.toml` `[workspace.dependencies]`）：`turbojpeg 1.6`（cmake、require-simd，JPEG 解码/编码）、`kamadak-exif 0.6`、`lcms2 6.3`（ICC 变换）、`rustybuzz 0.20`（字形 shaping）、`swash 0.2`（轮廓栅格化）、`fontdb 0.24`（系统字体发现）、`fast_image_resize 6.2`（SIMD resize）、`resvg 0.49`（default-features=false，署名平台 SVG mask 栅格化）、`rayon 1.12`、`clap 4`、`serde/serde_json`、`anyhow/thiserror`。`platen-core` 另依赖 `libc`（`getrusage` 峰值 RSS）。`platen-app` 依赖 `gpui-kit 1.0.0`（features: `gpui-pre`, `component`, `assets`）与 `image 0.25`（仅用于构造 GPUI 的 `RenderImage` 帧缓冲）。
 
 Release profile 为 `opt-level = 3`、`lto = "thin"`、`codegen-units = 1`、`panic = "abort"`、`strip = true`。
 
@@ -122,9 +122,11 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + EXIF + 输�
   - `Colophon`（画册，slug `colophon`）：下配重画廊式底纸；左侧衬线体 `No. {:02}` 大号版号 + 下方日期行，右侧机身·镜头行与曝光参数行两列对齐；细线开启时为照片外扩的矩形 keyline。
   - `Folio`（对开，slug `folio`）：更紧凑的编辑式版心；照片下方一条水平 hairline rule，其下左对齐 `版号 · 日期 · 机身 · 镜头` 单行与右对齐曝光行（SansMedium / Sans）。
   - `Museum`（博物馆，slug `museum`）：居中博物馆式装裱，版号（衬线居中）、机身·镜头行、日期·曝光信息行三行居中堆叠；细线开启时为照片外扩 keyline。
-- **题注与细线开关**：`caption=false` 时不生成任何 `TextRun`，底边留白按各版式无题注公式缩小；`hairline=false` 时 `keyline/rule` 为 `None`。
+- **题注与细线开关**：`caption=false` 时不生成题注 `TextRun`，底边留白按各版式无题注公式缩小；`hairline=false` 时 `keyline/rule` 为 `None`。
+- **作品名与署名（可选）**：`FrameOptions` 新增 `title: Option<String>` 与 `signature: Option<Signature>`（`platform` 七选一 / `handle` / `tone`）。`sanitized()` 会 trim 标题并丢弃空串、trim handle 且丢弃平台与 handle 皆空的署名。二者都为空时，三种版式严格沿用原几何与题注公式（逐像素不变）；只要存在其一，就在原题注块之后追加：作品名为衬线 `TextRun`（Colophon/Folio/Museum 字号 176u/164u/170u，tracking 0.012，左对齐 `photo.x`，`fit_width = w * 0.86`）；署名为右对齐 `SignatureRun`（字号 92u/88u/90u，右边界 `photo.right()`，`fit_width = w * 0.56`），并相应增大画布高度。`caption=false` 但有标题/署名时，走单独的无题注内容块，信号尺寸按各版式独立公式计算。
+- **署名色调**：`SignatureTone::Auto` 映射 `ColorRole::Ink`（随底纸），`Black` / `White` 映射为独立于底纸的纯黑 / 纯白 `ColorRole`。`LayoutPlan.signature` 携带 `SignatureRun { platform, handle, color, size, x, baseline, fit_width }`，`scaled(scale)` 随画布等比缩放。
 - **字号自适应**：每个 `TextRun` 带 `fit_width`，`typography.rs::layout_fitted` 以 2.5% 为步长缩小字号（连同 tracking 按比例）直到宽度适配，下限为原始大小的 80%。
-- `FrameOptions` 默认值：`ArchivalPaper` + `Colophon` + `hairline: true` + `caption: true` + `plate: 1`；`sanitized()` 将 `plate` 钳制为 `max(1)`。`LayoutPlan::scaled(scale)` 用于预览，按比例缩放矩形、细线宽度（最小 1px）、字号、锚点与 fit_width，并保持画布至少 1×1。
+- `FrameOptions` 默认值：`ArchivalPaper` + `Colophon` + `hairline: true` + `caption: true` + `plate: 1` + `title: None` + `signature: None`；`sanitized()` 将 `plate` 钳制为 `max(1)` 并清理标题/署名。`LayoutPlan::scaled(scale)` 用于预览，按比例缩放矩形、细线宽度（最小 1px）、字号、锚点、fit_width 与署名运行参数，并保持画布至少 1×1。
 - `output_file_name` 生成 `<stem>__<surface slug>__<style slug>[-plain].jpg`（`hairline=false` 时加 `-plain`）。
 
 ### 2.5 字体排版（`typography.rs`）
@@ -137,12 +139,14 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + EXIF + 输�
   - `SansMedium`：Avenir Next 500 → Avenir Next 400 → Helvetica Neue 500 → Helvetica Neue 400 → Arial 400；
   - 若主链为空回退到 `fontdb` 的 generic Serif/SansSerif；所有字体角色最后追加符号/CJK 回退：Helvetica Neue、Arial Unicode MS、PingFang SC、Apple Symbols。去重按字体数据指针 + index。
 - **Shaping**：`shape_text` 按字符在字体链中的首个覆盖字体（`charmap`，空格视为覆盖）切分为共享同一 face 的 run；每个 run 用 `rustybuzz`（LTR，`guess_segment_properties`）做 shaping；`tracking_em` 转成 `tracking = tracking_em * size` 逐字形加到 advance 上（末尾减一次得到精确宽度）。
-- **栅格化**：`draw_runs` 对每个 `PositionedGlyph` 使用 `swash` 的 `Render` + `Source::Outline` + `Format::Alpha`，按 `size` 直接矢量轮廓栅格化（`hint(false)`），由 placement 计算像素位置，以标准 alpha 混合公式（`(dst*(255-a) + color*a + 127)/255`）直接写入交错 RGB8 canvas。颜色角色 `Ink/Muted/Hairline`（Hairline 复用 muted）。
+- **栅格化**：`draw_runs` 对每个 `PositionedGlyph` 使用 `swash` 的 `Render` + `Source::Outline` + `Format::Alpha`，按 `size` 直接矢量轮廓栅格化（`hint(false)`），由 placement 计算像素位置，以标准 alpha 混合公式（`(dst*(255-a) + color*a + 127)/255`）直接写入交错 RGB8 canvas；`resolve_color` 将 `Ink/Muted/Hairline` 映射到调色板，并额外支持 `Black/White` 纯黑纯白。
+- **署名绘制**：`draw_signature` 在文字层之后绘制 `SignatureRun`：图标边长 `size * 1.05`、图标与 handle 间距 `size * 0.40`（仅图标或仅 handle 时无间距），按 `fit_width` 以 2.5% 步长整体缩小到最低 80%，块右边界对齐 `sig.x`；图标顶边 `baseline - icon_size * 0.80`，handle 用 SansMedium、tracking 0.02，图标与文字同色。平台图标由 `signature_icon.rs` 处理：内嵌 Simple Icons 的 7 个 24×24 SVG path（CC0），用 `resvg` 以 2× 超采样渲染 alpha 后盒式降采样，按 `(platform, size)` 缓存在全局 `Mutex<HashMap>`；`draw_platform` 以单色 alpha 混合写入 RGB8 canvas。
+- `typography::prewarm()` 在应用启动时同步预热 `fontdb` 与四个字体角色链，避免首次乐观首帧 / 标题渲染触发系统字体扫描。
 - UI 叠加文字由 GPUI 自身渲染，不经过此模块。
 
 ### 2.6 合成、编码与组包（`render.rs`、`image.rs`、`jpeg.rs`）
 
-- 导出：`new_canvas(plan, background)` 只给照片窗口以外的区域填底纸（窗口随后被解码覆盖）；`decorate(canvas, plan, palette, min_hairline)` 画 keyline（`draw_keyline`，四边 `fill_rect`）、rule 与全部文字；细线宽度取 `plan.hairline_width.round().max(min_hairline)`（导出传 2，预览传 1）。
+- 导出：`new_canvas(plan, background)` 只给照片窗口以外的区域填底纸（窗口随后被解码覆盖）；`decorate(canvas, plan, palette, min_hairline)` 画 keyline（`draw_keyline`，四边 `fill_rect`）、rule、全部文字（`draw_runs`）与可选署名（`draw_signature`）；细线宽度取 `plan.hairline_width.round().max(min_hairline)`（导出传 2，预览传 1）。
 - 预览：`compose_plan(plan, photo, palette, min_hairline)` = 新画布 + 校验照片尺寸与 `plan.photo` 取整矩形一致 + 拷贝照片 + `decorate`，与导出共享同一个 `decorate`。
 - `encode_jpeg`：TurboJPEG 压缩，`set_quality(quality)`，`set_subsamp(Subsamp::None)` 即 4:4:4 色度采样，避免细小题注字与高像素细节在色度下采样中受损。
 - `jpeg::assemble_with_extras(encoded, exif_app1, icc, extras, dpi, comment)`（`assemble` 是 `extras = &[]` 的薄封装）：先 `scan_body` 从 TurboJPEG 输出中找到第一个非 APPn/COM 标记（通常是 DQT）作为图像体，丢弃编码器自带的 APP/COM 段；然后重新拼装：
@@ -166,7 +170,8 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + EXIF + 输�
 - **DCT 缩放解码**：`display_image_from_bytes(data, icc, orientation, target_long_edge)` 调用 `image::decode_jpeg_scaled_rgb`；`choose_scaling_factor` 遍历 `Decompressor::supported_scaling_factors()`，在比例 ≤ 1.0 且缩放后长边 ≥ 目标的候选中选择“最小但仍覆盖目标”的缩放因子（比暴力缩放省大量解码时间），随后应用 EXIF 方向、用 `fast_image_resize` 的 Lanczos3 卷积缩放到精确目标长边（保持比例、最小 1px），最后仅当源 ICC 非 sRGB 时用 lcms2 转到 sRGB。
 - **预览合成**：`render_preview(base_srgb, meta, opts, sheet_width)` 调用与导出完全相同的 `build_layout`，按 `scale = min(sheet_width / full.canvas_w, 1.0)`（**从不放大**；`display_image_from_bytes` 同样只缩小，小图不会被放大到 2400 / 256 px）得到 `plan.scaled(scale)`，将 sRGB base 用 Lanczos3 resize 到 `plan.photo` 取整矩形，再用 sRGB `ResolvedPalette` 与 `min_hairline = 1` 调用同一个 `compose_plan`。因此版式几何与导出严格同源，只是分辨率与色彩空间不同。
 - **缩略图**：`render_thumbnail` 即 `display_image_from_bytes(..., THUMB_LONG_EDGE)`，快速生成 sRGB 底片缩略图。
-- **应用侧缓存与刷新**：`PlatenApp` 保存 `base_cache: VecDeque<(PathBuf, Arc<RgbImage>)>`，容量 `BASE_CACHE_CAP = 3`；`cache_base` 先移除同路径旧项再 `push_back`，超过 3 项从队首淘汰（即按最近使用的 3 张照片做 LRU）。`request_preview` 先用 `PreviewKey`（path + surface + style + hairline + caption + plate）比对当前预览，key 相同则直接返回；否则递增 `preview_seq`，在 `cx.background_spawn` 后台任务中命中缓存则只合成，未命中才读文件 + 解码 base（随后回填缓存），再按 `PREVIEW_SHEET_WIDTH` 合成。后台任务在读文件/解码前检查共享的 `preview_latest: Arc<AtomicU64>`，已被新请求取代的任务直接放弃（快速连按 `←/→` 不会排队解码一串 100MP 图）；UI 线程更新时再检查 `folder_seq` 与 `preview_seq`，过期结果直接丢弃；预览就绪前画布显示“正在显影”占位，切换照片后旧预览（路径不匹配）以 0.32 透明度显示为 stale 状态。
+- **占位首帧**：`render_placeholder_preview(meta, opts, sheet_width)` 复用 `build_layout` 与同一 `decorate`，把照片窗口填为 `background * 90% + ink * 10%` 的中性底块，保留底纸、细线、题注、标题与署名；尺寸与同宽度真实预览一致。
+- **乐观首帧 + 淡入**：`PlatenApp` 保存 `base_cache: VecDeque<(PathBuf, Arc<RgbImage>)>`，容量 `BASE_CACHE_CAP = 3`（最近使用 3 张 LRU），缩略图生成时同时保存 256 px sRGB 像素 `thumb_rgb`。`optimistic: Option<PreviewImage>` 在 UI 线程同步生成 1200 px 首帧（`OPTIMISTIC_SHEET_WIDTH`），来源优先级为：缓存 base(2400) → `thumb_rgb`(256) → `render_placeholder_preview`；缩略图晚到时若当前选中项仍无 base 缓存会再刷新一次首帧。`request_preview` 在启动后台任务前先调用 `refresh_optimistic`，因此切换照片 / 底纸 / 版式 / 标题 / 署名后，下一帧就显示新布局与新照片的低清版本或占位画框，不再黑屏，也不再使用 0.32 透明度的旧图变暗状态。`PreviewKey` 包含 path 与完整 `FrameOptions`（含 title/signature/plate）；`request_preview` 以 `PreviewKey` 去重、递增 `preview_seq`，后台任务在读文件 / 解码前检查共享的 `preview_latest: Arc<AtomicU64>`，被取代即放弃（快速连按 `←/→` 不会排队解码一串 100MP 图）；UI 线程再以 `folder_seq` + `preview_seq` 丢弃过期结果并回填 base 缓存。`render_canvas` 把最终 2000 px 预览叠在 optimistic 层上，以 `("preview-fade", preview_fade_seq)` 的 180 ms ease-out-quint 动画淡入（无 optimistic 层时直接显示最终图）。
 
 ## 4. 批量导出（`batch.rs`）
 
@@ -190,7 +195,7 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + EXIF + 输�
 
 ## 6. CLI（`crates/platen-cli/src/main.rs`，二进制 `platen`）
 
-`clap` derive 定义，参数 `--surface paper|rag|darkroom`（默认 paper）、`--style colophon|folio|museum`（默认 colophon）、`--no-hairline`、`--no-caption`、`--plate N`（render/preview/verify 为该张版号；batch 为第一张的版号，默认 1）。子命令：
+`clap` derive 定义，参数 `--surface paper|rag|darkroom`（默认 paper）、`--style colophon|folio|museum`（默认 colophon）、`--no-hairline`、`--no-caption`、`--plate N`（render/preview/verify 为该张版号；batch 为第一张的版号，默认 1），以及 preview/render/batch/verify 共用的 `ContentArgs`：`--title <标题>`、`--social x|bilibili|github|qq|instagram|weibo|youtube`、`--handle <账号>`、`--sig-tone auto|black|white`（经 `apply_content` 写入 `FrameOptions`；verify 用同一组内容参数复算期望）。子命令：
 
 - `inspect <paths...> [--json]`：路径可为文件或目录；文本模式打印尺寸/MP/比例、相机与镜头、曝光行、日期与 offset、作者/版权、ICC 描述/字节/分块数、EXIF 存在性、Software、序列号、Film Simulation 及 grain/color chrome；JSON 模式输出数组（含完整 `PhotoMetadata`、file_bytes、icc_*、has_exif、jfif_density、`export_color`、`carried_segments`、`dropped_segments`）；文本模式同样打印导出色彩决策与会被丢弃的段。
 - `preview <input> -o <output>`（默认 `--width 2000`=`PREVIEW_SHEET_WIDTH`、`--quality 95`）：以 2400px base + `render_preview` 生成 sRGB 预览 JPEG（4:4:4），stderr 打印 base/compose/total 毫秒数。
@@ -203,86 +208,71 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + EXIF + 输�
 
 ### 7.1 入口（`src/main.rs`）
 
-- 参数解析：`--folder|-f <dir>`、`--out|-o <dir>`，或首个非 `-` 开头的位置参数作为 folder。folder 缺省：`./test` 存在则用它；从 Finder 启动（cwd 为 `/`）时用 `~/Pictures`（不存在则 `$HOME`）；否则当前目录。`--out` 给出时导出目录固定（`ExportTarget::Fixed`），否则为 `ExportTarget::BesideFolder`：`<当前文件夹>/Platen Exports`，切换文件夹后随之变化。
+- 参数解析：`--folder|-f <path>`、`--out|-o <dir>`，或首个非 `-` 开头的位置参数（可为文件夹，也可为单张 JPEG）。folder 缺省：`./test` 存在则用它；从 Finder 启动（cwd 为 `/`）时用 `~/Pictures`（不存在则 `$HOME`）；否则当前目录。打开路径统一经 `expand_paths` 展开：目录用 `list_photos` 收集 JPEG，单文件必须是 JPEG，按规范化路径去重并按文件名自然序排序；只含一个文件时胶片条仅装裱该张。
+- 导出目录优先级：`--out`（`ExportTarget::Fixed`，仅覆盖本次启动，不写入设置）> 已记住的 `settings.json` `export_dir`（`Fixed`）> 跟随项目（`ExportTarget::BesideFolder`：`<当前文件夹>/Platen Exports`，切换文件夹后随之变化）。在界面中选择目录或点“跟随项目”会立即保存到 `~/Library/Application Support/Platen/settings.json`（`PLATEN_CONFIG_DIR` 可覆盖目录，用于测试/驱动隔离）；写入采用临时文件 + rename，损坏或缺失时回退默认值（见 `src/settings.rs`）。
 - `QuitMode::LastWindowClosed`：关闭唯一的窗口即退出进程，不会在 Dock 留下无窗口、无法重新打开的进程。
-- `gpui_kit::actions!` 声明动作：`PrevPhoto, NextPhoto, SetPaper, SetRag, SetDarkroom, CycleStyle, ToggleHairline, ToggleCaption, ExportCurrent, ExportAll, OpenFolder, ToggleFocus, ExitFocus, QuitApp`。
-- 窗口：`gpui_kit::open_window`，初始 `1480 × 920` 居中，透明标题栏（`appears_transparent: true`，traffic light 位于 `(18, 18)`），`app_owns_titlebar_drag: true`；标题 “Platen”；应用菜单（“Platen”、“显示”）与快捷键绑定都在 `main.rs` 中定义，key context 为 `Platen`（在 `app.rs` 根元素上 `.key_context("Platen")`）。
+- `gpui_kit::actions!` 声明动作：`PrevPhoto, NextPhoto, SetPaper, SetRag, SetDarkroom, CycleStyle, ToggleHairline, ToggleCaption, ExportCurrent, ExportAll, OpenFolder, OpenPhotos, OpenPaths, OpenViewer, ViewerClose, ViewerFramed, ViewerZoom25, ViewerZoom50, ViewerZoom100, ViewerZoom200, BlurInput, ToggleFocus, ExitFocus, QuitApp`。
+- 初始化：`gpui_kit::init` 后切到 Dark 主题并覆盖 `foreground/muted_foreground/border/input/selection/caret/background` 等 token；调用 `platen_core::typography::prewarm()` 预热字体库，避免首个乐观画框卡顿。
+- 窗口：`gpui_kit::open_window`，初始 `1480 × 920` 居中，透明标题栏（`appears_transparent: true`，traffic light 位于 `(18, 18)`），`app_owns_titlebar_drag: true`；标题 “Platen”。
+- 键位上下文是动态的：查看器打开时为 `PlatenViewer`；主界面输入框聚焦时为 `PlatenInput`（禁用单字母/数字/Space 等编辑冲突快捷键，保留 Esc 失焦与 `⌘O/⌘E/⇧⌘E/⌘Q`）；其余情况为 `Platen`。根元素每次渲染按状态选择 `.key_context(...)`。
 
 **快捷键**（`main.rs`）：
 
-| 按键 | 动作 | 行为 |
-| --- | --- | --- |
-| `←` / `k` | PrevPhoto | 上一张（首张回绕到末张） |
-| `→` / `j` | NextPhoto | 下一张（末张回绕到首张） |
-| `1` | SetPaper | 底纸：档案纸白 ArchivalPaper |
-| `2` | SetRag | 底纸：棉浆暖白 CottonRag |
-| `3` | SetDarkroom | 底纸：暗房炭黑 DarkroomCharcoal |
-| `b` | CycleStyle | 版式循环 Colophon → Folio → Museum → Colophon |
-| `h` | ToggleHairline | 开关细线（keyline / rule） |
-| `c` | ToggleCaption | 开关题注 |
-| `Tab` | ToggleFocus | 开关专注预览（隐藏底片条与检查器） |
-| `Esc` | ExitFocus | 仅在专注模式时退出专注 |
-| `⌘E` | ExportCurrent | 导出当前照片 |
-| `⇧⌘E` | ExportAll | 批量导出全部 |
-| `⌘O` | OpenFolder | 打开文件夹选择器（仅目录、单选） |
-| `⌘Q` | QuitApp | 退出 |
+| 上下文 | 按键 | 动作 | 行为 |
+| --- | --- | --- | --- |
+| `Platen` / `PlatenViewer` | `←` / `k` | PrevPhoto | 上一张（首张回绕到末张；查看器中同步切换原图） |
+| `Platen` / `PlatenViewer` | `→` / `j` | NextPhoto | 下一张（末张回绕到首张；查看器中同步切换原图） |
+| `Platen` | `1` | SetPaper | 底纸：档案纸白 ArchivalPaper |
+| `Platen` | `2` | SetRag | 底纸：棉浆暖白 CottonRag |
+| `Platen` | `3` | SetDarkroom | 底纸：暗房炭黑 DarkroomCharcoal |
+| `Platen` | `b` | CycleStyle | 版式循环 Colophon → Folio → Museum → Colophon |
+| `Platen` | `h` | ToggleHairline | 开关细线（keyline / rule） |
+| `Platen` | `c` | ToggleCaption | 开关题注 |
+| `Platen` | `Tab` | ToggleFocus | 开关专注预览（隐藏底片条与检查器） |
+| `Platen` | `Esc` | ExitFocus | 仅在专注模式时退出专注 |
+| `Platen` | `Space` | OpenViewer | 打开当前照片的原图查看器 |
+| `Platen` | `⌘E` | ExportCurrent | 导出当前照片 |
+| `Platen` | `⇧⌘E` | ExportAll | 批量导出全部 |
+| `Platen` / `PlatenInput` / `PlatenViewer` | `⌘O` | OpenPaths | 联合选择器（文件或文件夹、多选） |
+| `Platen` | `⇧⌘O` | OpenFolder | 打开文件夹选择器（仅目录、单选） |
+| `PlatenInput` | `Esc` | BlurInput | 令作品名/署名账号输入框失焦，恢复主快捷键 |
+| `PlatenViewer` | `Esc` / `z` / `Space` | ViewerClose | 关闭查看器返回装裱界面 |
+| `PlatenViewer` | `0` / `1` / `2` / `3` / `4` | ViewerFramed / ViewerZoom25 / 50 / 100 / 200 | 查看器缩放预设：装裱大小 / 25% / 50% / 100% / 200% |
+| 全部 | `⌘Q` | QuitApp | 退出 |
 
-菜单项文本：Platen → 打开文件夹… / 导出当前 / 导出全部 / 退出 Platen；显示 → 上一张 / 下一张 / 档案纸白 / 棉浆暖白 / 暗房炭黑 / 切换版式 / 切换细线 / 切换题注 / 专注预览。
+菜单项文本：Platen → 打开照片或文件夹… / 打开照片… / 打开文件夹… / 查看原图 / 导出当前 / 导出全部 / 退出 Platen；显示 → 上一张 / 下一张 / 档案纸白 / 棉浆暖白 / 暗房炭黑 / 切换版式 / 切换细线 / 切换题注 / 专注预览。
 
 ### 7.2 状态模型（`src/app.rs`）
 
-`PlatenApp` 字段：`folder`、`export_target`、`photos: Vec<PhotoEntry>`（path、file_name、meta、icc_desc、has_icc、`thumb: Option<Arc<RenderImage>>`）、`selected`、`surface`（默认 ArchivalPaper）、`style`（默认 Colophon）、`hairline: true`、`caption: true`、`focus_mode`、`focus_handle`、`strip_scroll: ScrollHandle`、`preview: Option<PreviewImage>`（image/width/height/key）、`preview_seq`、`preview_latest`（与后台任务共享的最新预览序号）、`preview_loading`、`preview_error`、`folder_seq`、`base_cache`（容量 3）、`export_state: ExportState`、`export_seq`、`export_inflight`（旧文件夹的导出仍在后台收尾时阻止新导出）、`notice`、`folder_error`。
+`PlatenApp` 字段：`folder`、`export_target`（Fixed / BesideFolder）、`photos: Vec<PhotoEntry>`（path、file_name、meta、icc_desc、has_icc、`thumb: Option<Arc<RenderImage>>`、`thumb_rgb: Option<Arc<RgbImage>>` 供乐观预览复用）、`selected`、`surface`（默认 ArchivalPaper）、`style`（默认 Colophon）、`hairline: true`、`caption: true`、`focus_mode`、`focus_handle`、`strip_scroll: ScrollHandle`、`preview: Option<PreviewImage>`（image/width/height/`PreviewKey { path, opts }`）、`preview_seq`、`preview_latest`、`preview_loading`、`preview_error`、`optimistic: Option<PreviewImage>`、`preview_fade_seq`、`folder_seq`、`base_cache`（容量 3）、`export_state`、`export_seq`、`export_inflight`、`notice`、`folder_error`、`settings: AppSettings`、`title_text`、`signature_platform`、`signature_handle`、`signature_tone`、`title_input`/`handle_input: Entity<InputState>`、`viewer: Option<ViewerState>`、`viewer_seq`、`viewer_latest`。
 
-界面常量：`TITLEBAR_H = 50`、`STATUS_H = 30`、`STRIP_W = 124`、`INSPECTOR_W = 302`、`CANVAS_PAD = 44`、`QUALITY = 96`、`BASE_CACHE_CAP = 3`。
+界面常量：`TITLEBAR_H = 50`、`STATUS_H = 30`、`STRIP_W = 124`、`INSPECTOR_W = 302`、`CANVAS_PAD = 44`、`QUALITY = 96`、`BASE_CACHE_CAP = 3`、`THUMB_WORKERS = 4`、`EXPORT_SUBDIR = "Platen Exports"`、`OPTIMISTIC_SHEET_WIDTH = 1200`、`PREVIEW_FADE_MS = 180`、`MAX_TITLE_CHARS = 60`、`MAX_HANDLE_CHARS = 48`。
 
-- `load_folder`：递增 `folder_seq / preview_seq / export_seq`（使旧异步任务全部失效），清空照片/预览/缓存/滚动条/导入错误/提示，并将导出状态复位为 `Idle`。同步遍历 `list_photos` 并对每张 `PhotoSource::from_path` 仅做头部解析（失败的文件被跳过）；若无可用照片设置 `folder_error = "{dir} 里没有可读取的 JPEG 照片"`；否则调用 `spawn_thumbnails` 与 `request_preview`。UI 线程只做头部元数据扫描，不阻塞在大图解码上。
-- `spawn_thumbnails`：`THUMB_WORKERS = 4` 个后台循环共享一个 `AtomicUsize` 队列游标，按胶片条顺序读取文件并 `render_thumbnail`（数百张照片不会一次排出数百个任务、同时占用数百份解码内存）；回到 UI 线程时检查 `folder_seq` 与索引对应 path 未变化后才写入 `entry.thumb`。
-- `frame_options(idx)`：`plate = idx + 1`（当前照片在列表中的序号即版号），并 `sanitized()`。
+- `load_paths(inputs, cx)`：调用 `expand_paths`（目录→`list_photos`；单文件校验 JPEG；canonicalize 去重；文件名自然序；`common_parent` 求出项目根目录）。出错或空结果在已有照片时写入 `notice`、无照片时写入 `folder_error` 并保留当前状态。成功后递增 `folder_seq / preview_seq / export_seq`、清空照片/预览/乐观首帧/缓存/滚动条/错误/提示/导出状态，写入 `folder = base_folder`，同步扫描头部元数据（`PhotoSource::from_path`，失败项跳过），再 `spawn_thumbnails` 与 `request_preview`。打开新路径时若查看器打开会先失效查看器任务。
+- `spawn_thumbnails`：`THUMB_WORKERS = 4` 个后台循环共享 `AtomicUsize` 游标，按胶片条顺序读取文件并 `render_thumbnail`；回到 UI 线程校验 `folder_seq` 与 path 后写入 `thumb` 与 `thumb_rgb`；若该张正是当前选中且尚无 base 缓存，则调用 `refresh_optimistic(cx, true)` 用缩略图升级首帧。
+- `frame_options(idx)`：`plate = idx + 1`，并带上作品名（trim 后非空才为 `Some`）与署名（platform/handle/tone，空署名省略），最后 `sanitized()`。标题与署名为会话级全局设置，不随照片切换、不持久化。
+- `mutate_frame_options(cx, change)`：对比修改前后当前照片的 `FrameOptions`，有变化即触发 `request_preview`；`on_title_input` / `on_handle_input` 监听 `InputState` 的 `Change`（按字符数截断 60/48 并回写 `set_value`）、`PressEnter`（焦点回根）、`Focus/Blur`（重绘以切换 key context）。
 - `select_index`：钳制索引、忽略重复选择、更新 `selected`、设置 `preview_loading`、`strip_scroll.scroll_to_item(idx)`、调用 `request_preview`。`prev/next` 在首尾回绕。
-- 预览异步：`request_preview` 以 `PreviewKey` 去重、递增 `preview_seq`、读取 base 缓存；后台任务内完成“命中缓存则复用/未命中则头部解析+读文件+DCT 缩放解码 base”以及 `render_preview`；UI 线程用 `folder_seq` 与 `preview_seq` 双重 guard 丢弃过期结果，仅在最新序列上写入 `preview` / `preview_error`，新 base 回填 `cache_base`。
-- 表面与版式切换（`set_surface/set_style/cycle_style/toggle_hairline/toggle_caption`）：更新对应字段后立刻 `request_preview`（几何/调色变化只触发 2000px 预览重合成，base 命中缓存时不重新解码）。
-- **导出状态机 `ExportState`**：`Idle` → `Running { done, total, label, started }` → `Finished { ok, message }`。`start_export_current` 与 `start_export_all` 在照片为空或已处于 `Running` 时直接忽略（防止重入/并发出两份导出）。
-  - 导出当前：输出路径取自对整条胶片条 `plan_jobs` 的第 `idx` 项（与“导出全部”同名，同 stem 的 `A.jpg` / `A.jpeg` 分别导出不会互相覆盖），后台 `create_dir_all` + `render_file(..., QUALITY=96)`；完成后 `export_state = Finished`（消息形如 `{name} · {w} × {h} · {secs}s`）并设置 `notice = "已导出到 {path}"`；失败则 `Finished { ok: false, message: "导出失败：{err}" }`。
-  - 导出全部：`plan_jobs(export_specs(), export_dir)`，每张照片按其序号 plate，线程数为 `available_parallelism().clamp(2, 6)`；用 `Arc<Mutex<Option<BatchProgress>>>` 作为进度槽，`run_batch` 的进度回调写入最新进度；UI 线程另起一个“进度排空”异步循环，每约 90 ms（`background_spawn(sleep 90ms)`）取走槽内进度并更新 `Running` 中的 done/total/label 与 `cx.notify()`，直到 `export_seq` 改变或状态不再为 `Running` 时退出；批处理完成消息形如 `已导出 {succeeded} / {total} 张 · {secs}s · 峰值 {rss} MB`，有失败时 `ok = false` 且 `notice` 报告失败张数与首个错误。
-  - `export_seq` 在切换文件夹与每次启动导出时递增；异步结果与进度循环均以它为 guard，旧导出的迟到结果不会污染新状态。
-- `open_folder`：`cx.prompt_for_paths`（仅目录、单选、提示“选择照片文件夹”），成功后 `load_folder`。
+- `refresh_optimistic(cx, force)`：为当前选择与选项同步合成 `OPTIMISTIC_SHEET_WIDTH = 1200` 的首帧预览，素材优先级为：base 缓存（2400px）→ 缩略图 `thumb_rgb`（256px）→ `render_placeholder_preview` 占位画框（底纸、细线、题注、标题、署名均按当前选项绘制，照片窗为底色调混合）。结果键与当前 `PreviewKey` 一致且非 force 时跳过。
+- 预览异步：`request_preview` 先 `bump_preview_seq` 递增序号并同步调用 `refresh_optimistic`（首帧立即可见），再后台生成 2000px 最终预览（命中 base 缓存则复用，未命中则头部解析 + 读取 + `display_image_from_bytes` 2400px）；后台任务在解码前置/解码后/合成前检查 `preview_latest`，被取代则提前退出。UI 线程用 `folder_seq` 与 `preview_seq` 双重 guard 丢弃过期结果，写入 `preview` 并递增 `preview_fade_seq` 触发淡入。若现有 `preview` 的 key 已与目标一致，仅递增序号作废在途请求并刷新乐观首帧。
+- 表面、版式、细线、题注、署名平台、署名色调变更：更新字段后立即 `request_preview`（几何/调色变化只触发预览重合成，base 命中缓存时不重新解码）；重复选中同一值直接忽略。
+- **原图查看器**（几何与解码目标见 `src/viewer.rs`）：`open_viewer` 打开全窗口查看器（初始 `ViewerZoom::Framed` = 与主画布相同的装裱显示宽度，空照片时不打开）；`request_viewer_decode` 根据当前缩放预设、Retina `scale_factor` 与舞台可用尺寸计算所需长边（百分比预设按设备像素 1:1：100% 时一个图像像素映射一个物理像素；解码目标上限 `VIEWER_MAX_LONG_EDGE = 12_000`，且只升不降），若当前纹理已足够大则直接复用，否则优先使用不小于目标的 base 缓存（`to_bgra`），再否则读原文件调用 `display_image_from_bytes(target)` 并 `into_bgra`（原地转换，避免整帧副本）。后台同样通过 `viewer_latest` 检查 superseded，UI 用 `viewer_seq` 守卫。`set_viewer_zoom` 切换预设并清零平移；`viewer_step` 切换照片并 `sync_viewer_photo` 重置状态重新解码；`viewer_mouse_down/move/up` 支持左键拖动平移与双击在 装裱大小 ↔ 100% 间切换；`viewer_scroll` 按滚轮/触控板位移平移；平移由 `clamp_pan` 钳制在舞台边界内，关闭/切换照片递增序号使旧解码失效。
+- **导出状态机 `ExportState`**：`Idle` → `Running { done, total, label, started }` → `Finished { ok, message }`。`start_export_current` 与 `start_export_all` 在照片为空或 `export_inflight` 为真时直接忽略（防止重入/并发出两份导出）。
+  - 导出目录统一由 `export_dir()` 取得：`Fixed(dir)` 用指定/记住目录，`BesideFolder` 用 `<folder>/Platen Exports`；单张与整项目导出都走同一目录。
+  - 导出当前：输出路径取自对整条胶片条 `plan_jobs` 的第 `idx` 项（与“导出全部”同名，同 stem 的 `A.jpg` / `A.jpeg` 分别导出不会互相覆盖），后台 `create_dir_all` + `render_file(..., QUALITY=96)`，选项包含当前作品名与署名；完成后 `export_state = Finished`（消息形如 `{name} · {w} × {h} · {secs}s`）并设置 `notice = "已导出到 {path}"；失败则 `Finished { ok: false, message: "导出失败：{err}" }`。
+  - 导出全部：`plan_jobs(export_specs(), export_dir)`，每张照片按其序号 plate 并带上当前标题/署名，线程数为 `available_parallelism().clamp(2, 6)`；用 `Arc<Mutex<Option<BatchProgress>>>` 作为进度槽，UI 线程另起异步循环每约 90 ms 排空并更新 `Running` 中的 done/total/label；完成消息形如 `已导出 {succeeded} / {total} 张 · {secs}s · 峰值 {rss} MB`，有失败时 `ok = false` 且 `notice` 报告失败张数与首个错误。
+  - `export_seq` 在切换路径与每次启动导出时递增；异步结果与进度循环均以它为 guard，旧导出的迟到结果不会污染新状态。
+- 打开与导出目录选择：`pick_paths(files, directories, multiple, prompt)` 统一封装 `prompt_for_paths`，成功后 `load_paths` 并通过 `update_in` 调用 `focus_root` 恢复根焦点；`open_any`（联合多选，`⌘O`）、`open_photos`（仅文件多选）、`open_folder`（仅目录单选）、`choose_export_dir`（仅目录单选，设置 `Fixed` 并保存）、`follow_project_export`（切回 `BesideFolder` 并保存 `export_dir: null`）。取消选择器不改变状态；选择器报错写入 `notice`。
+- 拖放：根元素 `.can_drop(|drag, ..| drag.is::<ExternalPaths>())` + `.on_drop::<ExternalPaths>`，把拖入的文件/文件夹交给 `load_paths`。
 
 ### 7.3 渲染函数与主题
 
-- `render`（`impl Render for PlatenApp`）：根节点 `#platen-root`，`.key_context("Platen")` + `track_focus`，注册所有 action 监听；纵向结构为 标题栏 → 主体行（专注模式隐藏底片条与检查器，只留画布）→ 状态栏。字体为 `Avenir Next`，回退 PingFang SC / Hiragino Sans GB / Arial Unicode MS / Apple Symbols / Helvetica。
-- `render_titlebar`：左侧衬线体 “Platen” + “装裱台”，中间当前文件名与 `{w} × {h} · {aspect} · {MP} MP`，右侧三个 `screen_button`：打开文件夹（⌘O，Ghost）、导出全部（⇧⌘E，Outline，无照片或导出中禁用）、导出当前（⌘E，Primary，无照片或导出中禁用）；左侧与中间区域 `on_mouse_down` 触发 `drag_window`（双击缩放，否则窗口拖动）。
+- `render`（`impl Render for PlatenApp`）：根节点 `#platen-root`，按状态动态设置 `.key_context(...)`（`PlatenViewer` / `PlatenInput` / `Platen`）+ `track_focus`，注册全部 action 监听（`PrevPhoto/NextPhoto` 在查看器打开时分派给 `viewer_step`）、`BlurInput` 与 `InputEscape`（输入框 Esc 传播时 `focus_root`）、拖放监听；查看器打开时只渲染 `render_viewer`，否则纵向为 标题栏 → 主体行（专注模式隐藏底片条与检查器，只留画布）→ 状态栏。字体为 `Avenir Next`，回退 PingFang SC / Hiragino Sans GB / Arial Unicode MS / Apple Symbols / Helvetica。
+- `render_titlebar`：左侧衬线体 “Platen” + “装裱台”（`.pl(84)` 避开交通灯），中间当前文件名与 `{w} × {h} · {aspect} · {MP} MP`，右侧四个 `screen_button`：打开照片…（⌘O，Ghost）、打开文件夹…（⇧⌘O，Ghost）、导出全部（⇧⌘E，Outline，无照片或导出中禁用）、导出当前（⌘E，Primary，无照片或导出中禁用）；左侧与中间区域 `on_mouse_down` 触发 `drag_window`（双击缩放，否则窗口拖动）。
 - `render_filmstrip`（宽 124）：标题 “底片” 与两位数量；每项为 66px 高缩略图 tile（选中边框 `ACCENT`）+ 两位序号 + 比例标签，`on_click` 选择，滚动由 `#filmstrip` 的 `overflow_y_scroll` + `strip_scroll` 管理；空列表显示 “暂无底片”。
-- `render_canvas`：按窗口 viewport、侧栏宽度（专注模式侧栏为 0）与 `CANVAS_PAD` 计算可用区域，将预览图按 `min(avail_w/iw, avail_h/ih)` 等比缩放并添加双层阴影；预览不存在时依次显示导入错误（“尚未装入底片”）、空文件夹提示（“此文件夹没有照片”/“把 JPEG 放进文件夹，或按 ⌘O 选择另一个文件夹”）或加载占位（“正在显影” + 文件名）。
-- `render_inspector`（宽 302）：三个分区——底纸（三个 `surface_row`，带 22px 色块 “A” 样例与选中圆点）、版式（三个 `style_row`，单选圆点）、细节（`toggle_row` 细线/题注开关）；“拍摄”分区以 `meta_row` 展示机身、镜头、曝光（f/、快门、ISO）、胶片模拟、日期、色彩（ICC 描述，或 “未命名 ICC” / “未嵌入（按 sRGB）”）、原始尺寸与 MP；底部 `render_inspector_footer` 显示“输出”目录路径（家目录下显示为 `~/…`，否则绝对路径；不再相对 cwd——Finder 启动时 cwd 为 `/`，会显示成 `Users/name/…`）与导出状态：运行中显示 “正在导出 done / total”、已用时、256px 宽进度条与当前 label；完成显示状态点（成功 ACCENT / 失败 DANGER）与消息；空闲时依次回退显示预览错误（DANGER）、`notice`、默认说明 “JPEG 96 · 300 dpi · ICC 与 EXIF 原样保留”。
-- `render_statusbar`：左侧 6 组快捷键提示（← → 切换、1 2 3 底纸、B 版式、H 细线、C 题注、Tab 专注）；右侧当前序号 `{:02} / {:02}`、`build_layout` 计算的导出画布尺寸与 MP、ICC 描述（或 “无 ICC”）。
-- 把 `RgbImage` 转为 GPUI 图像：`render_image_from_rgb` 调用 `to_bgra()` 后构造 `image::RgbaImage`/`ImageFrame` 并包装为 `RenderImage`（每张预览仅一帧）。
-- 主题 token 位于 `crates/platen-app/src/theme.rs`：`SHELL 0x121211`、`CANVAS 0x0A0A09`、`RAISED 0x1A1917`、`ROW_HOVER/TILE 0x171614`、`LINE 0x23221F`、`LINE_SOFT 0x1C1B18`、`LINE_STRONG 0x36332D`、`INK 0xEDE9E0`、`INK_SOFT 0xC7C1B4`、`MUTED 0x928C80`、`FAINT 0x666158`、`ACCENT 0xD8C5A3`、`PAPER 0xF2EDE3`、`PAPER_HOVER 0xFBF7EF`、`PAPER_INK 0x181714`、`PAPER_INK_SOFT 0x79736A`、`SWITCH_OFF 0x3B3730`、`DANGER 0xD98D7D`；字体常量 `UI_FONT = "Avenir Next"`、`SERIF_FONT = "Iowan Old Style"`；`hex(rgb)` 把版式调色板转为 24-bit token，`tracked(text)` 用 hair space 模拟小号大写标签的字距。
-
-## 8. Vendored GPUI 补丁与原因
-
-本机工具链为 **Rust 1.99.1**（`rustc 1.99.1 (58cf8f9c3 2026-10-13)`、`cargo 1.99.1`）。该工具链把 `str::trim_prefix` 与 `std::mem::DropGuard` 门控为 unstable，而 `gpui 0.3.0` 及其过程宏 crate 使用了它们，导致直接编译上游 crates.io 版本失败。根 `Cargo.toml` 通过 `[patch.crates-io]` 将三个 crate 指向仓库内副本：
-
-```toml
-[patch.crates-io]
-gpui-macros = { path = "vendor/gpui-macros" }
-gpui-pre-macros = { path = "vendor/gpui-pre-macros" }
-gpui = { path = "vendor/gpui" }
-```
-
-- `vendor/gpui-macros/src/derive_inspector_reflection.rs:169` 与 `vendor/gpui-pre-macros/src/derive_inspector_reflection.rs:169`：将 `trim_prefix` 调用替换为 `let line = line.strip_prefix(' ').unwrap_or(&line);`（行为等价：只去掉每行开头的一个空格）。
-- `vendor/gpui/src/app.rs:3921` 附近：新增本地最小等价实现 `struct DropGuard<T, F: FnOnce(T)>`（含 `new`、`Drop`、`Deref`、`DerefMut`），替代 unstable 的 `std::mem::DropGuard`，在 drop 时以存储值调用 `on_drop`（用于 `Lease`/app 借用守卫，见 `app.rs:3960` 起的 `guard: DropGuard<(Lease<T>, &'a mut App), fn((Lease<T>, &'a mut App))>`）。
-- 其余 `vendor/gpui`（含 `Cargo.toml.orig` 等上游文件）保持 0.3.0 内容；升级工具链到这些 API 稳定后，可移除 `[patch.crates-io]` 与 `vendor/`。
-
-## 9. 打包与图标脚本
-
-- `scripts/make_icon.sh`：若 `assets/icon.svg` 不存在则写入内置 SVG（暖黑圆角方形 `#121211`、内嵌米白纸面 `#F8F6F1`、单条细沙色 keyline `#D8C5A3`、无文字），优先使用 `/opt/homebrew/bin/magick`（可用 `MAGICK` 环境变量覆盖）渲染 `assets/AppIcon-1024.png`，再用 `sips` 生成 `AppIcon.iconset` 全部尺寸（16/32/128/256/512 及 @2x），`iconutil -c icns` 输出 `assets/AppIcon.icns`。
-- `scripts/bundle.sh`：默认执行 `cargo build --release -p platen-app`（`SKIP_BUILD=1` 可跳过并复用 `target/release/platen-app`），在 `dist/Platen.app` 生成 `Contents/MacOS/Platen`、`Contents/Resources/AppIcon.icns`（仅当 `assets/AppIcon.icns` 存在，缺失不报错）与 `Contents/Info.plist`（Bundle ID `studio.platen.app`、可执行文件 `Platen`、`LSMinimumSystemVersion 13.0`、`NSHighResolutionCapable true`、`NSPrincipalClass NSApplication`、`CFBundleShortVersionString 0.1.0`、`CFBundleIconFile AppIcon`）；若系统有 `codesign` 则执行 ad-hoc 签名 `codesign --force --deep -s - dist/Platen.app`。`dist/` 已在 `.gitignore` 中忽略。
-- 从 Finder 启动 `.app` 时进程 cwd 为 `/`，默认打开 `~/Pictures`，导出到所选文件夹下的 `Platen Exports/`；命令行 `--folder` / `--out` 可覆盖。
-- `scripts/check.sh`：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、release CLI 构建与 `smoke_test.sh`。
-
-## 10. 错误模型与边界
-
-- `platen-core/src/error.rs` 定义 `Error` 枚举：`Io`、`Jpeg(String)`、`Unsupported { path, reason }`、`Metadata`、`Icc`、`Typography`、`InvalidInput`，并从 `turbojpeg::Error` / `lcms2::Error` 自动转换；库内统一返回 `Result<T> = std::result::Result<T, Error>`。
-- 当前仅支持 8 位 RGB / 灰度 JPEG 输入（`jpg/jpeg/jpe`）；CMYK/YCCK、>8 bit、无损 JPEG 以 `Unsupported` 报清楚原因；非 JPEG 或损坏文件在 CLI 中会以错误退出，在应用中导入阶段被跳过、预览阶段记录 `preview_error`。
-- 所有输出经 `write_atomic` 原子替换目标文件（同名覆盖，但不会出现截断文件）；拒绝覆盖源照片；应用与 CLI 共用 `plan_jobs` 命名与去重。
-- `panic = "abort"`（release），应用无持久化状态/无项目文件格式：每次启动按命令行或默认目录重新扫描。
+- `render_canvas`：按窗口 viewport、侧栏宽度（专注模式侧栏为 0）与 `CANVAS_PAD` 计算可用区域，将预览图按 `min(avail_w/iw, avail_h/ih)` 等比缩放并添加双层阴影。渲染使用相对定位叠层：底层为当前选项的乐观首帧（`optimistic`），上层为最终 2000px 预览（`preview`，key 匹配时）；当两者都存在时，最终层以 `("preview-fade", preview_fade_seq)` 的 180ms `ease_out_quint` 动画从透明淡入，不再出现黑屏或旧图变暗。无可用图像时依次显示导入错误（“尚未装入底片”）、空状态（“装入照片” + “选择照片…”/“选择文件夹…”按钮）、预览错误（“无法显影”）或加载占位（“正在显影” + 文件名）。画布右下角有“双击查看原图”提示（`#canvas-viewer-hint`），画布 `#canvas-area` 单击聚焦根、双击打开查看器。
+- `render_viewer`（全窗口替换主界面，`#viewer-root`）：顶部 48px 工具栏（`.pl(84)` 避开交通灯）：`← 返回装裱`（`#viewer-back`）、文件名 + `{orig_w} × {orig_h} · {缩放标签}` + 加载中“正在解析原图…”，中间为可 `drag_window` 的空白区，右侧 上一张（`#viewer-prev`）/ 下一张（`#viewer-next`）与 5 个缩放按钮（`#viewer-zoom-{framed,25,50,100,200}`，当前项高亮，aria 标签“原图缩放 …”）。中部舞台 `#viewer-stage` 为白纸底 `PAPER`，图片按计算显示尺寸绝对定位居中并叠加 `PAPER_LINE` 细边、白纸底与阴影；支持鼠标按下/拖动/松开/移出/滚轮平移与双击缩放。底部 28px 提示条：`← → 切换照片 · 滚轮 / 拖动 平移 · 双击 100% / 装裱 · Esc / Z / Space 关闭`。
+- `render_inspector`（宽 302）：四个分区——底纸（三个 `surface_row`，带 22px 色块 “A” 样例与选中圆点）、版式（三个 `style_row`，单选圆点）、作品（`render_work_section`：作品名 `Input`、署名平台 8 个 `choice_chip`（无 + X / 哔哩哔哩 / GitHub / QQ / Instagram / 微博 / YouTube，英文 aria 标签）、署名账号 `Input`、色调 3 个 `choice_chip`（随底纸 / 黑 / 白）与 “画面右下 · 留空不显示” 提示）、细节（`toggle_row` 细线/题注开关）；“拍摄”分区以 `meta_row` 展示机身、镜头、曝光（f/、快门、ISO）、胶片模拟、日期、色彩（ICC 描述，或 “未命名 ICC” / “未嵌入（按 sRGB）”）、原始尺寸与 MP；底部 `render_inspector_footer` 显示 “输出” 标签与 `固定目录`/`跟随项目` 说明、目录路径（家目录下显示为 `~/…`，否则绝对路径——不再相对 cwd，Finder 启动时 cwd 为 `/` 会显示成 `Users/name/…`）、`选择目录…`（`#export-choose-dir`）与 `跟随项目`（`#export-follow`）按钮，以及导出状态：运行中显示 “正在导出 done / total”、已用时、256px 宽进度条与当前 label；完成显示状态点（成功 ACCENT / 失败 DANGER）与消息；空闲时依次回退显示预览错误（DANGER）、`notice`、默认说明 “JPEG 96 · 300 dpi · ICC 与 EXIF 原样保留”。
+- `render_statusbar`：左侧 7 组快捷键提示（← → 切换、Space 原图、1 2 3 底纸、B 版式、H 细线、C 题注、Tab 专注）；右侧当前序号 `{:02} / {:02}`、`build_layout` 计算的导出画布尺寸与 MP、ICC 描述（或 “无 ICC”）。
+- 把像素转为 GPUI 图像：`render_image_from_bgra(width, height, bgra)` 直接构造 `image::RgbaImage`/`ImageFrame` 并包装为 `RenderImage`（查看器路径零额外拷贝）；`render_image_from_rgb(img)` 对预览/缩略图调用 `to_bgra()` 后委托前者（每张预览仅一帧）。
+- 主题 token 位于 `crates/platen-app/src/theme.rs`：`SHELL 0x121211`、`CANVAS 0x0A0A09`、`RAISED 0x1A1917`、`ROW_HOVER/TILE 0x171614`、`LINE 0x23221F`、`LINE_SOFT 0x1C1B18`、`LINE_STRONG 0x36332D`、`INK 0xEDE9E0`、`INK_SOFT 0xC7C1B4`、`MUTED 0x928C80`、`FAINT 0x666158`、`ACCENT 0xD8C5A3`、`PAPER 0xF2EDE3`、`PAPER_HOVER 0xFBF7EF`、`PAPER_LINE 0xDDD5C7`（查看器白纸舞台细边）、`PAPER_INK 0x181714`、`PAPER_INK_SOFT 0x79736A`、`SWITCH_OFF 0x3B3730`、`DANGER 0xD98D7D`；字体常量 `UI_FONT = "Avenir Next"`、`SERIF_FONT = "Iowan Old Style"`；`hex(rgb)` 把版式调色板转为 24-bit token，`tracked(text)` 用 hair space 模拟小号大写标签的字距。

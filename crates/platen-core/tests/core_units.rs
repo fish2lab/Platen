@@ -14,9 +14,12 @@ use platen_core::image::{
 };
 use platen_core::jpeg::{self, JpegInfo};
 use platen_core::layout::{
-    build_layout, FrameOptions, FrameStyle, LayoutPlan, MatSurface,
+    build_layout, ColorRole, FontRole, FrameOptions, FrameStyle, LayoutPlan, MatSurface,
+    Signature, SignaturePlatform, SignatureTone,
 };
-use platen_core::preview::{display_image_from_bytes, render_preview, render_thumbnail};
+use platen_core::preview::{
+    display_image_from_bytes, render_placeholder_preview, render_preview, render_thumbnail,
+};
 use platen_core::render::{
     output_file_name, render_bytes, render_file, PLATEN_SOFTWARE,
 };
@@ -881,4 +884,112 @@ fn preview_pipeline_composes_small_sheet() {
     let thumb = render_thumbnail(&input_bytes, source.icc.as_ref(), source.metadata.orientation)
         .expect("thumbnail");
     assert_eq!(thumb.long_edge(), 64);
+
+    // The optimistic placeholder uses the same sheet size as the real preview
+    // and keeps the mat, caption and a tinted photo tile instead of a blank sheet.
+    let placeholder = render_placeholder_preview(&source.metadata, &opts, 60).expect("placeholder");
+    assert_eq!(placeholder.width, expected_plan.canvas_w);
+    assert_eq!(placeholder.height, expected_plan.canvas_h);
+    assert_eq!(placeholder.pixels.len(), placeholder.width as usize * placeholder.height as usize * 3);
+    let distinct: HashSet<[u8; 3]> = placeholder
+        .pixels
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .copied()
+        .collect();
+    assert!(distinct.len() >= 3, "placeholder keeps mat, caption and photo tile");
+}
+
+// ---------------------------------------------------------------------------
+// Title, signature and icon coverage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn title_and_signature_layout_is_opt_in_and_bounded() {
+    let meta = sample_meta(6000, 4000);
+    let base_opts = FrameOptions::new().with_plate(1);
+
+    // Without title/signature the layout stays exactly as before.
+    let captions_off = build_layout(&meta, &FrameOptions::new().with_caption(false));
+    assert!(captions_off.runs.is_empty());
+    assert!(captions_off.signature.is_none());
+    let base = build_layout(&meta, &base_opts);
+    assert!(base.runs.iter().all(|run| run.text != "Autumn Light"));
+    assert!(base.signature.is_none());
+
+    for style in FrameStyle::ALL {
+        for surface in MatSurface::ALL {
+            let plain = build_layout(&meta, &base_opts.clone().with_style(style).with_surface(surface));
+            let opts = base_opts
+                .clone()
+                .with_style(style)
+                .with_surface(surface)
+                .with_title("  Autumn Light  ")
+                .with_signature(Some(
+                    Signature::new(Some(SignaturePlatform::GitHub), "fish2lab")
+                        .with_tone(SignatureTone::Auto),
+                ));
+            let plan = build_layout(&meta, &opts);
+            assert!(plan.canvas_h >= plain.canvas_h);
+            let title = plan
+                .runs
+                .iter()
+                .find(|run| run.text == "Autumn Light")
+                .expect("title run");
+            assert_eq!(title.font, FontRole::Serif);
+            assert!(title.size > 0.0 && title.baseline > plan.photo.bottom());
+            assert!(title.baseline < plan.canvas_h as f32);
+            let sig = plan.signature.as_ref().expect("signature run");
+            assert_eq!(sig.platform, Some(SignaturePlatform::GitHub));
+            assert_eq!(sig.handle, "fish2lab");
+            assert_eq!(sig.color, ColorRole::Ink);
+            assert!((sig.x - plan.photo.right()).abs() < 0.5);
+            assert!(sig.baseline > plan.photo.bottom() && sig.baseline < plan.canvas_h as f32);
+        }
+    }
+
+    // Tone overrides the mat ink colour; sanitize drops empty title/handle.
+    let mut opts = FrameOptions::new().with_signature(Some(
+        Signature::new(Some(SignaturePlatform::X), "").with_tone(SignatureTone::White),
+    ));
+    let plan = build_layout(&meta, &opts);
+    let icon_only = plan.signature.as_ref().unwrap();
+    assert_eq!(icon_only.color, ColorRole::White);
+    assert_eq!(icon_only.platform, Some(SignaturePlatform::X));
+    opts = opts.with_signature(Some(Signature::new(None, "solo").with_tone(SignatureTone::Black)));
+    let plan = build_layout(&meta, &opts);
+    let handle_only = plan.signature.as_ref().unwrap();
+    assert_eq!(handle_only.color, ColorRole::Black);
+    assert!(handle_only.platform.is_none());
+
+    let cleaned = FrameOptions::new()
+        .with_title("   ")
+        .with_signature(Some(Signature::new(None, "   ")))
+        .sanitized();
+    assert!(cleaned.title.is_none());
+    assert!(cleaned.signature.is_none());
+}
+
+#[test]
+fn signature_icon_masks_cover_every_platform() {
+    for platform in SignaturePlatform::ALL {
+        let mask = platen_core::signature_icon::platform_mask(platform, 24);
+        assert_eq!(mask.len(), 24 * 24);
+        assert!(mask.iter().any(|&alpha| alpha > 0), "{platform:?} mask is empty");
+        assert!(mask.iter().any(|&alpha| alpha > 200), "{platform:?} mask has no solid pixels");
+        assert_eq!(platen_core::signature_icon::platform_mask(platform, 24).as_ptr(), mask.as_ptr());
+    }
+    let mut pixels = vec![240u8; 16 * 16 * 3];
+    platen_core::signature_icon::draw_platform(
+        &mut pixels,
+        16,
+        16,
+        SignaturePlatform::GitHub,
+        2,
+        2,
+        12,
+        [20, 20, 20],
+    );
+    assert!(pixels.chunks(3).any(|px| px == [20, 20, 20]));
 }

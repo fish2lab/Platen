@@ -10,7 +10,7 @@ use platen_core::preview::{display_image_from_bytes, render_preview, render_thum
 use platen_core::render::{render_file, write_atomic};
 use platen_core::source::{list_photos, natural_cmp, PhotoSource};
 use platen_core::verify::verify_export;
-use platen_core::{FrameOptions, FrameStyle, MatSurface};
+use platen_core::{FrameOptions, FrameStyle, MatSurface, Signature, SignaturePlatform, SignatureTone};
 use rayon::prelude::*;
 use serde_json::json;
 
@@ -55,6 +55,44 @@ impl StyleArg {
     }
 }
 
+#[derive(clap::Args, Clone, Debug, Default)]
+struct ContentArgs {
+    /// Work title rendered as a serif line on the mat.
+    #[arg(long)]
+    title: Option<String>,
+    /// Signature platform mark: x, bilibili, github, qq, instagram, weibo, youtube.
+    #[arg(long)]
+    social: Option<String>,
+    /// Signature handle / username rendered next to the mark.
+    #[arg(long)]
+    handle: Option<String>,
+    /// Signature ink: auto (follows mat ink), black or white.
+    #[arg(long)]
+    sig_tone: Option<String>,
+}
+
+fn apply_content(mut opts: FrameOptions, content: &ContentArgs) -> Result<FrameOptions> {
+    if let Some(title) = &content.title {
+        opts = opts.with_title(title);
+    }
+    let platform = match &content.social {
+        Some(s) => Some(
+            SignaturePlatform::from_slug(s)
+                .with_context(|| format!("unknown social platform '{s}' (expected x, bilibili, github, qq, instagram, weibo or youtube)"))?,
+        ),
+        None => None,
+    };
+    let tone = match &content.sig_tone {
+        Some(s) => SignatureTone::from_slug(s).with_context(|| format!("unknown signature tone '{s}' (expected auto, black or white)"))?,
+        None => SignatureTone::Auto,
+    };
+    let handle = content.handle.clone().unwrap_or_default();
+    if (platform.is_some() || !handle.trim().is_empty()) && (content.social.is_some() || content.handle.is_some() || content.sig_tone.is_some()) {
+        opts = opts.with_signature(Some(Signature::new(platform, handle).with_tone(tone)));
+    }
+    Ok(opts.sanitized())
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Inspect EXIF, Fujifilm MakerNotes, dimensions and ICC of JPEG files.
@@ -82,6 +120,8 @@ enum Command {
         width: u32,
         #[arg(long, default_value_t = 95, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: u8,
+        #[command(flatten)]
+        content: ContentArgs,
     },
     /// Render one full-resolution framed export.
     Render {
@@ -102,6 +142,8 @@ enum Command {
         quality: u8,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        content: ContentArgs,
     },
     /// Batch export every JPEG in the given files/folders with a bounded worker pool.
     Batch {
@@ -132,6 +174,8 @@ enum Command {
         manifest: Option<PathBuf>,
         #[arg(long)]
         quiet: bool,
+        #[command(flatten)]
+        content: ContentArgs,
     },
     /// Verify ICC bytes, EXIF fields, dimension tags (and optionally photo pixels).
     Verify {
@@ -151,6 +195,8 @@ enum Command {
         pixels: bool,
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        content: ContentArgs,
     },
     /// Measure import, preview, single 100MP export and batch export performance.
     Bench {
@@ -170,13 +216,14 @@ enum Command {
     },
 }
 
-fn base_options(surface: SurfaceArg, style: StyleArg, no_hairline: bool, no_caption: bool, plate: u32) -> FrameOptions {
-    FrameOptions::new()
+fn base_options(surface: SurfaceArg, style: StyleArg, no_hairline: bool, no_caption: bool, plate: u32, content: &ContentArgs) -> Result<FrameOptions> {
+    let opts = FrameOptions::new()
         .with_surface(surface.to_surface())
         .with_style(style.to_style())
         .with_hairline(!no_hairline)
         .with_caption(!no_caption)
-        .with_plate(plate)
+        .with_plate(plate);
+    apply_content(opts, content)
 }
 
 fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -306,17 +353,23 @@ fn cmd_render(input: &Path, output: &Path, opts: &FrameOptions, quality: u8, as_
     Ok(())
 }
 
-fn build_variants(surface: SurfaceArg, style: StyleArg, all_surfaces: bool, all_styles: bool, no_hairline: bool, no_caption: bool) -> Vec<FrameOptions> {
+fn build_variants(surface: SurfaceArg, style: StyleArg, all_surfaces: bool, all_styles: bool, no_hairline: bool, no_caption: bool, content: &ContentArgs) -> Result<Vec<FrameOptions>> {
     // Plates are assigned per input by `variant_specs`.
     let surfaces: Vec<MatSurface> = if all_surfaces { MatSurface::ALL.to_vec() } else { vec![surface.to_surface()] };
     let styles: Vec<FrameStyle> = if all_styles { FrameStyle::ALL.to_vec() } else { vec![style.to_style()] };
+    let template = apply_content(FrameOptions::new(), content)?;
     let mut out = Vec::new();
     for s in &surfaces {
         for st in &styles {
-            out.push(FrameOptions::new().with_surface(*s).with_style(*st).with_hairline(!no_hairline).with_caption(!no_caption));
+            let mut opts = template.clone();
+            opts.surface = *s;
+            opts.style = *st;
+            opts.hairline = !no_hairline;
+            opts.caption = !no_caption;
+            out.push(opts);
         }
     }
-    out
+    Ok(out)
 }
 
 struct BatchArgs<'a> {
@@ -462,26 +515,26 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
         Command::Inspect { paths, json } => cmd_inspect(paths, *json),
-        Command::Preview { input, output, surface, style, no_hairline, no_caption, plate, width, quality } => {
-            let opts = base_options(*surface, *style, *no_hairline, *no_caption, *plate);
+        Command::Preview { input, output, surface, style, no_hairline, no_caption, plate, width, quality, content } => {
+            let opts = base_options(*surface, *style, *no_hairline, *no_caption, *plate, content)?;
             cmd_preview(input, output, &opts, *width, *quality)
         }
-        Command::Render { input, output, surface, style, no_hairline, no_caption, plate, quality, json } => {
-            let opts = base_options(*surface, *style, *no_hairline, *no_caption, *plate);
+        Command::Render { input, output, surface, style, no_hairline, no_caption, plate, quality, json, content } => {
+            let opts = base_options(*surface, *style, *no_hairline, *no_caption, *plate, content)?;
             cmd_render(input, output, &opts, *quality, *json)
         }
-        Command::Batch { inputs, out_dir, surface, style, all_surfaces, all_styles, no_hairline, no_caption, plate, quality, jobs, manifest, quiet } => cmd_batch(BatchArgs {
+        Command::Batch { inputs, out_dir, surface, style, all_surfaces, all_styles, no_hairline, no_caption, plate, quality, jobs, manifest, quiet, content } => cmd_batch(BatchArgs {
             inputs,
             out_dir,
-            variants: build_variants(*surface, *style, *all_surfaces, *all_styles, *no_hairline, *no_caption),
+            variants: build_variants(*surface, *style, *all_surfaces, *all_styles, *no_hairline, *no_caption, content)?,
             first_plate: *plate,
             quality: *quality,
             jobs: *jobs,
             manifest: manifest.as_deref(),
             quiet: *quiet,
         }),
-        Command::Verify { input, output, surface, style, no_hairline, no_caption, plate, pixels, json } => {
-            let opts = base_options(*surface, *style, *no_hairline, *no_caption, *plate);
+        Command::Verify { input, output, surface, style, no_hairline, no_caption, plate, pixels, json, content } => {
+            let opts = base_options(*surface, *style, *no_hairline, *no_caption, *plate, content)?;
             let report = verify_export(input, output, &opts, *pixels)?;
             if *json {
                 println!("{}", serde_json::to_string_pretty(&report)?);

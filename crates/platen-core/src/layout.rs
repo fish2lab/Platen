@@ -135,7 +135,172 @@ impl FrameStyle {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Social platforms whose monochrome mark may lead a signature line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignaturePlatform {
+    X,
+    Bilibili,
+    GitHub,
+    Qq,
+    Instagram,
+    Weibo,
+    YouTube,
+}
+
+impl SignaturePlatform {
+    pub const ALL: [SignaturePlatform; 7] = [
+        SignaturePlatform::X,
+        SignaturePlatform::Bilibili,
+        SignaturePlatform::GitHub,
+        SignaturePlatform::Qq,
+        SignaturePlatform::Instagram,
+        SignaturePlatform::Weibo,
+        SignaturePlatform::YouTube,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SignaturePlatform::X => "X",
+            SignaturePlatform::Bilibili => "哔哩哔哩",
+            SignaturePlatform::GitHub => "GitHub",
+            SignaturePlatform::Qq => "QQ",
+            SignaturePlatform::Instagram => "Instagram",
+            SignaturePlatform::Weibo => "微博",
+            SignaturePlatform::YouTube => "YouTube",
+        }
+    }
+
+    pub fn english_label(self) -> &'static str {
+        match self {
+            SignaturePlatform::X => "X",
+            SignaturePlatform::Bilibili => "Bilibili",
+            SignaturePlatform::GitHub => "GitHub",
+            SignaturePlatform::Qq => "QQ",
+            SignaturePlatform::Instagram => "Instagram",
+            SignaturePlatform::Weibo => "Weibo",
+            SignaturePlatform::YouTube => "YouTube",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            SignaturePlatform::X => "x",
+            SignaturePlatform::Bilibili => "bilibili",
+            SignaturePlatform::GitHub => "github",
+            SignaturePlatform::Qq => "qq",
+            SignaturePlatform::Instagram => "instagram",
+            SignaturePlatform::Weibo => "weibo",
+            SignaturePlatform::YouTube => "youtube",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "x" | "twitter" => Some(SignaturePlatform::X),
+            "bilibili" | "b站" | "bili" => Some(SignaturePlatform::Bilibili),
+            "github" | "gh" => Some(SignaturePlatform::GitHub),
+            "qq" | "tencentqq" => Some(SignaturePlatform::Qq),
+            "instagram" | "ins" | "ig" => Some(SignaturePlatform::Instagram),
+            "weibo" | "sinaweibo" | "微博" => Some(SignaturePlatform::Weibo),
+            "youtube" | "yt" => Some(SignaturePlatform::YouTube),
+            _ => None,
+        }
+    }
+}
+
+/// Monochrome ink for the signature mark and handle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureTone {
+    /// Follows the mat ink colour: black on paper, white on darkroom.
+    #[default]
+    Auto,
+    Black,
+    White,
+}
+
+impl SignatureTone {
+    pub const ALL: [SignatureTone; 3] = [SignatureTone::Auto, SignatureTone::Black, SignatureTone::White];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SignatureTone::Auto => "随底纸",
+            SignatureTone::Black => "黑",
+            SignatureTone::White => "白",
+        }
+    }
+
+    pub fn english_label(self) -> &'static str {
+        match self {
+            SignatureTone::Auto => "Auto",
+            SignatureTone::Black => "Black",
+            SignatureTone::White => "White",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            SignatureTone::Auto => "auto",
+            SignatureTone::Black => "black",
+            SignatureTone::White => "white",
+        }
+    }
+
+    pub fn from_slug(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "ink" => Some(SignatureTone::Auto),
+            "black" | "dark" => Some(SignatureTone::Black),
+            "white" | "light" => Some(SignatureTone::White),
+            _ => None,
+        }
+    }
+}
+
+/// A monochrome social mark followed by a handle in the signature corner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Signature {
+    #[serde(default)]
+    pub platform: Option<SignaturePlatform>,
+    #[serde(default)]
+    pub handle: String,
+    #[serde(default)]
+    pub tone: SignatureTone,
+}
+
+impl Signature {
+    pub fn new(platform: Option<SignaturePlatform>, handle: impl Into<String>) -> Self {
+        Self { platform, handle: handle.into(), tone: SignatureTone::Auto }
+    }
+
+    pub fn with_platform(mut self, platform: Option<SignaturePlatform>) -> Self {
+        self.platform = platform;
+        self
+    }
+
+    pub fn with_handle(mut self, handle: impl Into<String>) -> Self {
+        self.handle = handle.into();
+        self
+    }
+
+    pub fn with_tone(mut self, tone: SignatureTone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.platform.is_none() && self.handle.trim().is_empty()
+    }
+
+    /// Trimmed signature, or `None` when it carries neither a mark nor a handle.
+    pub fn sanitized(self) -> Option<Self> {
+        let handle = self.handle.trim().to_string();
+        let sig = Self { handle, ..self };
+        if sig.is_empty() { None } else { Some(sig) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrameOptions {
     pub surface: MatSurface,
     pub style: FrameStyle,
@@ -143,11 +308,25 @@ pub struct FrameOptions {
     pub caption: bool,
     /// 1-based plate number shown in the colophon.
     pub plate: u32,
+    /// Optional work title rendered as a serif line in the mat.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional monochrome platform mark + handle in the bottom-right corner.
+    #[serde(default)]
+    pub signature: Option<Signature>,
 }
 
 impl Default for FrameOptions {
     fn default() -> Self {
-        Self { surface: MatSurface::ArchivalPaper, style: FrameStyle::Colophon, hairline: true, caption: true, plate: 1 }
+        Self {
+            surface: MatSurface::ArchivalPaper,
+            style: FrameStyle::Colophon,
+            hairline: true,
+            caption: true,
+            plate: 1,
+            title: None,
+            signature: None,
+        }
     }
 }
 
@@ -175,8 +354,22 @@ impl FrameOptions {
         self.plate = plate.max(1);
         self
     }
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+    pub fn with_signature(mut self, signature: Option<Signature>) -> Self {
+        self.signature = signature;
+        self
+    }
+    pub fn with_signature_parts(mut self, platform: Option<SignaturePlatform>, handle: impl Into<String>) -> Self {
+        self.signature = Some(Signature::new(platform, handle));
+        self
+    }
     pub fn sanitized(mut self) -> Self {
         self.plate = self.plate.max(1);
+        self.title = self.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        self.signature = self.signature.and_then(Signature::sanitized);
         self
     }
 }
@@ -209,6 +402,10 @@ pub enum ColorRole {
     Ink,
     Muted,
     Hairline,
+    /// Pure black, independent of the mat surface.
+    Black,
+    /// Pure white, independent of the mat surface.
+    White,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +451,50 @@ impl TextRun {
     }
 }
 
+/// Right-aligned monochrome signature line: optional platform mark plus handle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignatureRun {
+    pub platform: Option<SignaturePlatform>,
+    pub handle: String,
+    pub color: ColorRole,
+    pub size: f32,
+    /// Right edge of the signature block.
+    pub x: f32,
+    /// Baseline y coordinate.
+    pub baseline: f32,
+    /// If set, the renderer shrinks mark + handle (down to 80%) to fit.
+    pub fit_width: Option<f32>,
+}
+
+impl SignatureRun {
+    fn new(sig: &Signature, x: f32, baseline: f32, size: f32, fit_width: f32) -> Self {
+        let color = match sig.tone {
+            SignatureTone::Auto => ColorRole::Ink,
+            SignatureTone::Black => ColorRole::Black,
+            SignatureTone::White => ColorRole::White,
+        };
+        Self {
+            platform: sig.platform,
+            handle: sig.handle.clone(),
+            color,
+            size,
+            x,
+            baseline,
+            fit_width: Some(fit_width),
+        }
+    }
+
+    pub fn scaled(&self, s: f32) -> Self {
+        Self {
+            size: self.size * s,
+            x: self.x * s,
+            baseline: self.baseline * s,
+            fit_width: self.fit_width.map(|w| w * s),
+            ..self.clone()
+        }
+    }
+}
+
 /// Complete resolution-independent composition plan for one framed photo.
 #[derive(Clone, Debug)]
 pub struct LayoutPlan {
@@ -267,6 +508,8 @@ pub struct LayoutPlan {
     /// Stroke width of keyline / rule in output pixels.
     pub hairline_width: f32,
     pub runs: Vec<TextRun>,
+    /// Optional bottom-right signature (monochrome mark + handle).
+    pub signature: Option<SignatureRun>,
     pub style: FrameStyle,
     pub surface: MatSurface,
     /// Typography scale unit, useful for inspection and tests.
@@ -283,6 +526,7 @@ impl LayoutPlan {
             rule: self.rule.map(|r| r.scaled(scale)),
             hairline_width: (self.hairline_width * scale).max(1.0),
             runs: self.runs.iter().map(|r| r.scaled(scale)).collect(),
+            signature: self.signature.as_ref().map(|s| s.scaled(scale)),
             style: self.style,
             surface: self.surface,
             unit: self.unit * scale,
@@ -389,7 +633,11 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
     let mut rule: Option<Rect> = None;
     let hairline_width = (3.0 * u).round().max(2.0);
 
-    let hc_f: f32;
+    let title = opts.title.clone();
+    let signature = opts.signature.clone();
+    let mut signature_run: Option<SignatureRun> = None;
+
+    let mut hc_f: f32;
 
     match style {
         FrameStyle::Colophon => {
@@ -404,7 +652,8 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
                 let top_pad = 170.0 * u;
                 let b1 = (photo_bottom + gap as f32 + top_pad).round();
                 let b2 = (b1 + row_gap).round();
-                hc_f = (b2 + 28.0 * u + bottom_margin as f32).ceil();
+                let mut bottom = b2 + 28.0 * u;
+                hc_f = (bottom + bottom_margin as f32).ceil();
 
                 runs.push(TextRun {
                     text: plate_label(plate),
@@ -456,6 +705,56 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
                         fit_width: Some(w * 0.54),
                     });
                 }
+                if title.is_some() || signature.is_some() {
+                    let title_size = 176.0 * u;
+                    let sig_size = 92.0 * u;
+                    if let Some(title_text) = &title {
+                        let baseline = (bottom + 105.0 * u + title_size * 0.72).round();
+                        runs.push(TextRun {
+                            text: title_text.clone(),
+                            font: FontRole::Serif,
+                            size: title_size,
+                            tracking_em: 0.012,
+                            color: ColorRole::Ink,
+                            align: TextAlign::Left,
+                            x: photo_x,
+                            baseline,
+                            fit_width: Some(w * 0.86),
+                        });
+                        bottom = baseline + title_size * 0.26;
+                    }
+                    if let Some(sig) = &signature {
+                        let baseline = (bottom + 92.0 * u + sig_size * 0.74).round();
+                        signature_run = Some(SignatureRun::new(sig, right, baseline, sig_size, w * 0.56));
+                        bottom = baseline + sig_size * 0.26;
+                    }
+                    hc_f = (bottom + bottom_margin as f32).ceil();
+                }
+            } else if title.is_some() || signature.is_some() {
+                let title_size = 176.0 * u;
+                let sig_size = 92.0 * u;
+                let mut bottom = photo_bottom;
+                if let Some(title_text) = &title {
+                    let baseline = (bottom + 120.0 * u + title_size * 0.72).round();
+                    runs.push(TextRun {
+                        text: title_text.clone(),
+                        font: FontRole::Serif,
+                        size: title_size,
+                        tracking_em: 0.012,
+                        color: ColorRole::Ink,
+                        align: TextAlign::Left,
+                        x: photo_x,
+                        baseline,
+                        fit_width: Some(w * 0.86),
+                    });
+                    bottom = baseline + title_size * 0.26;
+                }
+                if let Some(sig) = &signature {
+                    let baseline = (bottom + 92.0 * u + sig_size * 0.74).round();
+                    signature_run = Some(SignatureRun::new(sig, right, baseline, sig_size, w * 0.56));
+                    bottom = baseline + sig_size * 0.26;
+                }
+                hc_f = bottom + (top as f32 * 1.16).round();
             } else {
                 hc_f = top as f32 + h + (top as f32 * 1.16).round();
             }
@@ -471,7 +770,8 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
                 let tech_size = 92.0 * u;
                 let baseline = (rule_y + (wr_f * if panorama { 0.022 } else { 0.018 }).round() + text_size * 0.74).round();
                 let bottom_margin = (wr_f * if panorama { 0.060 } else { 0.054 }).round();
-                hc_f = baseline + text_size * 0.26 + bottom_margin;
+                let mut bottom = baseline + text_size * 0.26;
+                hc_f = bottom + bottom_margin;
 
                 let mut left_parts: Vec<String> = vec![format!("{:02}", plate)];
                 if let Some(d) = meta.date_short() {
@@ -507,9 +807,59 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
                         fit_width: Some(w * 0.32),
                     });
                 }
+                if title.is_some() || signature.is_some() {
+                    let title_size = 164.0 * u;
+                    let sig_size = 88.0 * u;
+                    if let Some(title_text) = &title {
+                        let title_baseline = (bottom + 102.0 * u + title_size * 0.72).round();
+                        runs.push(TextRun {
+                            text: title_text.clone(),
+                            font: FontRole::Serif,
+                            size: title_size,
+                            tracking_em: 0.012,
+                            color: ColorRole::Ink,
+                            align: TextAlign::Left,
+                            x: photo_x,
+                            baseline: title_baseline,
+                            fit_width: Some(w * 0.86),
+                        });
+                        bottom = title_baseline + title_size * 0.26;
+                    }
+                    if let Some(sig) = &signature {
+                        let sig_baseline = (bottom + 90.0 * u + sig_size * 0.74).round();
+                        signature_run = Some(SignatureRun::new(sig, right, sig_baseline, sig_size, w * 0.56));
+                        bottom = sig_baseline + sig_size * 0.26;
+                    }
+                    hc_f = bottom + bottom_margin;
+                }
                 if opts.hairline {
                     rule = Some(Rect { x: photo_x, y: rule_y, w, h: hairline_width });
                 }
+            } else if title.is_some() || signature.is_some() {
+                let title_size = 164.0 * u;
+                let sig_size = 88.0 * u;
+                let mut bottom = photo_bottom;
+                if let Some(title_text) = &title {
+                    let title_baseline = (bottom + 118.0 * u + title_size * 0.72).round();
+                    runs.push(TextRun {
+                        text: title_text.clone(),
+                        font: FontRole::Serif,
+                        size: title_size,
+                        tracking_em: 0.012,
+                        color: ColorRole::Ink,
+                        align: TextAlign::Left,
+                        x: photo_x,
+                        baseline: title_baseline,
+                        fit_width: Some(w * 0.86),
+                    });
+                    bottom = title_baseline + title_size * 0.26;
+                }
+                if let Some(sig) = &signature {
+                    let sig_baseline = (bottom + 90.0 * u + sig_size * 0.74).round();
+                    signature_run = Some(SignatureRun::new(sig, right, sig_baseline, sig_size, w * 0.56));
+                    bottom = sig_baseline + sig_size * 0.26;
+                }
+                hc_f = bottom + (top as f32 * 1.14).round();
             } else {
                 hc_f = top as f32 + h + (top as f32 * 1.14).round();
             }
@@ -524,7 +874,8 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
                 let b2 = (b1 + 116.0 * u).round();
                 let b3 = (b2 + 104.0 * u).round();
                 let bottom_margin = (wr_f * 0.070).round();
-                hc_f = b3 + 28.0 * u + bottom_margin;
+                let mut bottom = b3 + 28.0 * u;
+                hc_f = bottom + bottom_margin;
 
                 runs.push(TextRun {
                     text: plate_label(plate),
@@ -570,6 +921,56 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
                         fit_width: Some(w * 0.92),
                     });
                 }
+                if title.is_some() || signature.is_some() {
+                    let title_size = 170.0 * u;
+                    let sig_size = 90.0 * u;
+                    if let Some(title_text) = &title {
+                        let title_baseline = (bottom + 108.0 * u + title_size * 0.72).round();
+                        runs.push(TextRun {
+                            text: title_text.clone(),
+                            font: FontRole::Serif,
+                            size: title_size,
+                            tracking_em: 0.012,
+                            color: ColorRole::Ink,
+                            align: TextAlign::Center,
+                            x: center_x,
+                            baseline: title_baseline,
+                            fit_width: Some(w * 0.86),
+                        });
+                        bottom = title_baseline + title_size * 0.26;
+                    }
+                    if let Some(sig) = &signature {
+                        let sig_baseline = (bottom + 90.0 * u + sig_size * 0.74).round();
+                        signature_run = Some(SignatureRun::new(sig, right, sig_baseline, sig_size, w * 0.56));
+                        bottom = sig_baseline + sig_size * 0.26;
+                    }
+                    hc_f = bottom + bottom_margin;
+                }
+            } else if title.is_some() || signature.is_some() {
+                let title_size = 170.0 * u;
+                let sig_size = 90.0 * u;
+                let mut bottom = photo_bottom;
+                if let Some(title_text) = &title {
+                    let title_baseline = (bottom + 124.0 * u + title_size * 0.72).round();
+                    runs.push(TextRun {
+                        text: title_text.clone(),
+                        font: FontRole::Serif,
+                        size: title_size,
+                        tracking_em: 0.012,
+                        color: ColorRole::Ink,
+                        align: TextAlign::Center,
+                        x: center_x,
+                        baseline: title_baseline,
+                        fit_width: Some(w * 0.86),
+                    });
+                    bottom = title_baseline + title_size * 0.26;
+                }
+                if let Some(sig) = &signature {
+                    let sig_baseline = (bottom + 90.0 * u + sig_size * 0.74).round();
+                    signature_run = Some(SignatureRun::new(sig, right, sig_baseline, sig_size, w * 0.56));
+                    bottom = sig_baseline + sig_size * 0.26;
+                }
+                hc_f = bottom + top as f32;
             } else {
                 hc_f = (top + ih + top) as f32;
             }
@@ -587,6 +988,7 @@ pub fn build_layout(meta: &PhotoMetadata, opts: &FrameOptions) -> LayoutPlan {
         rule,
         hairline_width,
         runs,
+        signature: signature_run,
         style,
         surface,
         unit: u,

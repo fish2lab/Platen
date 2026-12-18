@@ -13,7 +13,7 @@ use crate::image::{encode_jpeg, resize_rgb_with, RgbImage};
 use crate::jpeg::{self, JpegInfo};
 use crate::layout::{build_layout, FrameOptions, FrameStyle, LayoutPlan, MatSurface, Rect, MAX_JPEG_DIMENSION};
 use crate::source::PhotoSource;
-use crate::typography::{draw_runs, TextColors};
+use crate::typography::{draw_runs, draw_signature, TextColors};
 
 pub const PLATEN_SOFTWARE: &str = "Platen 1.0";
 pub const PLATEN_COMMENT: &str = "Framed with Platen 1.0";
@@ -145,7 +145,11 @@ fn decorate(canvas: &mut RgbImage, plan: &LayoutPlan, palette: ResolvedPalette, 
     }
     let colors = TextColors { ink: palette.ink, muted: palette.muted };
     let (w, h) = (canvas.width, canvas.height);
-    draw_runs(&mut canvas.pixels, w, h, &plan.runs, &colors)
+    draw_runs(&mut canvas.pixels, w, h, &plan.runs, &colors)?;
+    if let Some(sig) = &plan.signature {
+        draw_signature(&mut canvas.pixels, w, h, sig, &colors)?;
+    }
+    Ok(())
 }
 
 /// Compose a complete framed image from a layout plan, a photo image that

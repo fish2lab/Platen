@@ -17,4 +17,5 @@ rustybuzz.workspace = true
 swash.workspace = true
 fontdb.workspace = true
 fast_image_resize.workspace = true
+resvg.workspace = true
 libc = "0.2"

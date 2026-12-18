@@ -7,7 +7,7 @@ use swash::zeno::Format;
 use swash::FontRef;
 
 use crate::error::{Error, Result};
-use crate::layout::{ColorRole, FontRole, TextAlign, TextRun};
+use crate::layout::{ColorRole, FontRole, SignatureRun, TextAlign, TextRun};
 
 #[derive(Clone, Debug, Default)]
 pub struct TextColors {
@@ -196,6 +196,81 @@ fn layout_fitted(text: &str, role: FontRole, size: f32, tracking_em: f32, fit_wi
     }
 }
 
+/// Warm the system font database and the primary faces. Call once off the UI
+/// thread so the first optimistic preview does not pay the font scan cost.
+pub fn prewarm() {
+    for role in [FontRole::Serif, FontRole::SerifItalic, FontRole::Sans, FontRole::SansMedium] {
+        let _ = face_chain(role);
+    }
+}
+
+fn resolve_color(role: ColorRole, colors: &TextColors) -> [u8; 3] {
+    match role {
+        ColorRole::Ink => colors.ink,
+        ColorRole::Muted | ColorRole::Hairline => colors.muted,
+        ColorRole::Black => [0, 0, 0],
+        ColorRole::White => [255, 255, 255],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shaped(
+    pixels: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    scale_ctx: &mut ScaleContext,
+    faces: &[FaceData],
+    shaped: &ShapedText,
+    start_x: f32,
+    baseline: f32,
+    color: [u8; 3],
+) {
+    for glyph in &shaped.glyphs {
+        let face = &faces[glyph.face_ix];
+        let Some(font_ref) = FontRef::from_index(&face.data, face.index as usize) else {
+            continue;
+        };
+        let mut scaler = scale_ctx.builder(font_ref).size(shaped.size).hint(false).build();
+        let mut render = Render::new(&[Source::Outline]);
+        render.format(Format::Alpha);
+        let Some(image) = render.render(&mut scaler, glyph.glyph_id) else {
+            continue;
+        };
+        if image.data.is_empty() {
+            continue;
+        }
+        let width = image.placement.width as i32;
+        let height = image.placement.height as i32;
+        if width <= 0 || height <= 0 {
+            continue;
+        }
+        let origin_x = (start_x + glyph.x).round() as i32 + image.placement.left;
+        let origin_y = (baseline - glyph.y).round() as i32 - image.placement.top;
+        for row in 0..height {
+            let cy = origin_y + row;
+            if cy < 0 || cy >= canvas_h as i32 {
+                continue;
+            }
+            let src_row = row as usize * width as usize;
+            for col in 0..width {
+                let alpha = image.data[src_row + col as usize] as u32;
+                if alpha == 0 {
+                    continue;
+                }
+                let cx = origin_x + col;
+                if cx < 0 || cx >= canvas_w as i32 {
+                    continue;
+                }
+                let at = (cy as usize * canvas_w as usize + cx as usize) * 3;
+                let inv = 255 - alpha;
+                pixels[at] = ((pixels[at] as u32 * inv + color[0] as u32 * alpha + 127) / 255) as u8;
+                pixels[at + 1] = ((pixels[at + 1] as u32 * inv + color[1] as u32 * alpha + 127) / 255) as u8;
+                pixels[at + 2] = ((pixels[at + 2] as u32 * inv + color[2] as u32 * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 /// Rasterize all text runs directly into an interleaved RGB8 canvas. Glyphs are
 /// vector outlines rasterized at the exact target resolution by swash.
 pub fn draw_runs(pixels: &mut [u8], canvas_w: u32, canvas_h: u32, runs: &[TextRun], colors: &TextColors) -> Result<()> {
@@ -207,61 +282,59 @@ pub fn draw_runs(pixels: &mut [u8], canvas_w: u32, canvas_h: u32, runs: &[TextRu
         if run.size <= 0.1 || run.text.is_empty() {
             continue;
         }
-        let color = match run.color {
-            ColorRole::Ink => colors.ink,
-            ColorRole::Muted => colors.muted,
-            ColorRole::Hairline => colors.muted,
-        };
+        let color = resolve_color(run.color, colors);
         let (faces, shaped) = layout_fitted(&run.text, run.font, run.size, run.tracking_em, run.fit_width);
         let start_x = match run.align {
             TextAlign::Left => run.x,
             TextAlign::Center => run.x - shaped.width * 0.5,
             TextAlign::Right => run.x - shaped.width,
         };
-        for glyph in &shaped.glyphs {
-            let face = &faces[glyph.face_ix];
-            let Some(font_ref) = FontRef::from_index(&face.data, face.index as usize) else {
-                continue;
-            };
-            let mut scaler = scale_ctx.builder(font_ref).size(shaped.size).hint(false).build();
-            let mut render = Render::new(&[Source::Outline]);
-            render.format(Format::Alpha);
-            let Some(image) = render.render(&mut scaler, glyph.glyph_id) else {
-                continue;
-            };
-            if image.data.is_empty() {
-                continue;
-            }
-            let width = image.placement.width as i32;
-            let height = image.placement.height as i32;
-            if width <= 0 || height <= 0 {
-                continue;
-            }
-            let origin_x = (start_x + glyph.x).round() as i32 + image.placement.left;
-            let origin_y = (run.baseline - glyph.y).round() as i32 - image.placement.top;
-            for row in 0..height {
-                let cy = origin_y + row;
-                if cy < 0 || cy >= canvas_h as i32 {
-                    continue;
-                }
-                let src_row = row as usize * width as usize;
-                for col in 0..width {
-                    let alpha = image.data[src_row + col as usize] as u32;
-                    if alpha == 0 {
-                        continue;
-                    }
-                    let cx = origin_x + col;
-                    if cx < 0 || cx >= canvas_w as i32 {
-                        continue;
-                    }
-                    let at = (cy as usize * canvas_w as usize + cx as usize) * 3;
-                    let inv = 255 - alpha;
-                    pixels[at] = ((pixels[at] as u32 * inv + color[0] as u32 * alpha + 127) / 255) as u8;
-                    pixels[at + 1] = ((pixels[at + 1] as u32 * inv + color[1] as u32 * alpha + 127) / 255) as u8;
-                    pixels[at + 2] = ((pixels[at + 2] as u32 * inv + color[2] as u32 * alpha + 127) / 255) as u8;
-                }
-            }
+        draw_shaped(pixels, canvas_w, canvas_h, &mut scale_ctx, &faces, &shaped, start_x, run.baseline, color);
+    }
+    Ok(())
+}
+
+/// Rasterize a right-aligned signature block (optional platform mark + handle).
+/// Mark and text share one monochrome ink and shrink together to fit.
+pub fn draw_signature(pixels: &mut [u8], canvas_w: u32, canvas_h: u32, sig: &SignatureRun, colors: &TextColors) -> Result<()> {
+    if pixels.len() < canvas_w as usize * canvas_h as usize * 3 {
+        return Err(Error::Typography("canvas buffer is smaller than its dimensions".into()));
+    }
+    if sig.size <= 0.1 {
+        return Ok(());
+    }
+    let has_handle = !sig.handle.is_empty();
+    if sig.platform.is_none() && !has_handle {
+        return Ok(());
+    }
+    let faces = face_chain(FontRole::SansMedium);
+    let fit = sig.fit_width.unwrap_or(f32::INFINITY);
+    let mut scale = 1.0f32;
+    let (shaped, icon_size, gap) = loop {
+        let size = sig.size * scale;
+        let shaped = shape_text(&sig.handle, &faces, size, 0.02);
+        let icon_size = (size * 1.05).round().max(1.0);
+        let gap = if sig.platform.is_some() && has_handle { (size * 0.40).round().max(1.0) } else { 0.0 };
+        let icon_w = if sig.platform.is_some() { icon_size } else { 0.0 };
+        let total = icon_w + gap + shaped.width;
+        if total <= fit + 0.5 || scale <= 0.80 {
+            break (shaped, icon_size, gap);
         }
+        scale = (scale - 0.025).max(0.80);
+    };
+    let color = resolve_color(sig.color, colors);
+    let icon_w = if sig.platform.is_some() { icon_size } else { 0.0 };
+    let total = icon_w + gap + shaped.width;
+    let left = sig.x - total;
+    if let Some(platform) = sig.platform {
+        let icon_x = left.round() as i32;
+        let icon_y = (sig.baseline - icon_size * 0.80).round() as i32;
+        crate::signature_icon::draw_platform(pixels, canvas_w, canvas_h, platform, icon_x, icon_y, icon_size.round().max(1.0) as u32, color);
+    }
+    if has_handle && !shaped.glyphs.is_empty() {
+        let mut scale_ctx = ScaleContext::new();
+        let text_x = left + icon_w + gap;
+        draw_shaped(pixels, canvas_w, canvas_h, &mut scale_ctx, &faces, &shaped, text_x, sig.baseline, color);
     }
     Ok(())
 }

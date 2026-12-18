@@ -24,33 +24,48 @@ Release profile 为 `opt-level = 3`、`lto = "thin"`、`codegen-units = 1`、`pa
 JPEG 文件
   │  source.rs: read_jpeg_head / PhotoSource::from_path / from_bytes
   ▼
-容器头解析（jpeg.rs::parse）→ 尺寸、APP0 JFIF、APP1 EXIF、APP2 ICC（分块重组）
-  │
+容器头解析（jpeg.rs::parse）→ 尺寸、APP0 JFIF、APP1 EXIF、APP2 ICC（分块重组）、
+  │                             可透传段 extra_segments / 按策略丢弃的 dropped_segments
   ├─ exif_meta.rs::parse_metadata → PhotoMetadata（含 Fujifilm MakerNote）
   └─ icc.rs::IccProfile::from_bytes → description + raw bytes
   ▼
-decode：image.rs::decode_jpeg_full（libjpeg-turbo，RGB8）+ apply_orientation（EXIF 1..=8）
+守卫：same_file(source, output) → 拒绝覆盖源文件
   ▼
-layout：layout.rs::build_layout(meta, opts) → LayoutPlan（canvas/photo/keyline/rule/TextRun）
+色彩决策：PhotoSource::export_color → ExportColor { Untagged | Source(RGB ICC) | GrayToSrgb(GRAY ICC) }
+  │                                  （CMYK/YCCK、>8 bit、非 RGB/GRAY ICC → Unsupported）
   ▼
-palette：icc.rs::resolve_palette(source.icc, sRGB design tokens) → ResolvedPalette
+layout：render.rs::export_plan → build_layout(显示方向 meta, opts)，画布超过 65500 px 立即报错
   ▼
-compose：render.rs::compose_plan → RGB canvas（底纸、照片、细线、文字）
+palette：ExportColor::palette(surface) → ResolvedPalette（sRGB 设计色转入输出编码空间）
   ▼
-encode：image.rs::encode_jpeg（libjpeg-turbo，quality，Subsamp::None 即 4:4:4）
+canvas：new_canvas 只填充照片窗口以外的底纸
   ▼
-assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + 补丁后 EXIF + ICC 分块 + 原样保留的其它 APPn/COM 段 + Platen COM + 编码体）
+decode：PhotoSource::decode_export_into —— libjpeg-turbo 以 canvas pitch 直接解码进照片窗口
+  │     （Orientation 2–8 先整幅解码再 orient_into 跨步写入；GrayToSrgb 时逐行转 sRGB）
   ▼
-容器级复检（icc_preserved / exif_preserved）→ 写文件 → RenderReport
+decorate：细线 / rule / 文字（typography::draw_runs）
+  ▼
+encode：image.rs::encode_jpeg（quality，Subsamp::None 即 4:4:4）
+  ▼
+EXIF：patch_exif_app1（尺寸/Software/Orientation）+ refresh_thumbnail（160 px 装裱后缩略图）→ 释放 canvas
+  ▼
+assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + EXIF + 输出 ICC 分块 + extra_segments + Platen COM + 编码体）
+  ▼
+容器级复检（icc_preserved / exif_preserved）→ write_atomic（同目录临时文件 + rename）→ RenderReport
 ```
+
+照片不再有独立的全尺寸缓冲：解码目标就是画布内的照片窗口，100MP 导出峰值 RSS 约 0.6 GB（重构前约 0.9 GB）。
 
 ### 2.1 导入与 JPEG 容器解析（`source.rs`、`jpeg.rs`）
 
-- `source.rs::read_jpeg_head` 最多读取文件前 1 MiB；若 `jpeg::parse` 未能完整解析（例如头部段超过 1 MiB），回退为读取整个文件。
-- `jpeg::parse` 从 SOI 起逐段扫描标记直到 SOS/EOI：提取 SOF 帧宽高/精度/分量数；APP0 中 `JFIF\0` 的 density；第一个 APP1 中 `Exif\0\0` 的完整 payload（`exif_app1`）；APP2 中 `ICC_PROFILE\0` 的分块，按序号 `1..=total` 校验并拼接为完整 ICC 字节（`JpegInfo.icc`、`icc_chunks`）；其余 APPn / COM 段（XMP APP1、IPTC/Photoshop APP13、FlashPix/MPF APP2、其它 APP3..APP15 与源 COM）按原顺序字节级收集到 `JpegInfo.extra_segments: Vec<(u8, Vec<u8>)>`。
-- `PhotoSource` 持有 `path`、`metadata`、`icc: Option<IccProfile>`、`exif_app1`、`jpeg: JpegInfo`、`file_bytes`；文件头导入阶段不解码像素。
-- `source.rs::list_photos` 仅列出目录下非隐藏、扩展名为 `jpg/jpeg/jpe`（不区分大小写）的普通文件，并按自然序（数字串按数值比较，其余按 ASCII 小写比较，最后回退原串）排序。`source.rs::natural_cmp` 被公开导出；CLI 的 `expand_inputs` 展开目录/显式文件后先去重，再按同一自然序（文件名相同则按完整路径）排序，顺序与 App 胶片条一致。
-- `PhotoSource::decode_full_oriented` 供校验使用：全分辨率解码后应用 EXIF Orientation。
+- `source.rs::read_jpeg_head` 最多读取文件前 1 MiB；只有 `jpeg::parse` 的标记扫描确实走到 SOS（`JpegInfo.reached_scan`）或已读完整个文件时才采用头部，否则回退读取整个文件。（恰好切在段边界的 1 MiB 头部会被当成“解析成功”，静默丢掉其后的 ICC 分块或 XMP——`acceptance.rs` 有回归测试。）
+- `jpeg::parse` 从 SOI 起逐段扫描标记直到 SOS/EOI：提取 SOF 帧宽高/精度/分量数；APP0 中 `JFIF\0` 的 density；第一个 APP1 中 `Exif\0\0` 的完整 payload（`exif_app1`）；APP2 中 `ICC_PROFILE\0` 的分块，按序号 `1..=total` 校验并拼接为完整 ICC 字节（`JpegInfo.icc`、`icc_chunks`）。其余 APPn / COM 段按 `codestream_bound_segment` 分两类：
+  - **透传**（`extra_segments`，按原顺序字节级保留）：XMP APP1、IPTC/Photoshop APP13、FlashPix APP2、其它 APP3..APP15 与源 COM；
+  - **丢弃**（`dropped_segments`，记录可读名称）：`APP14 "Adobe"`（颜色变换标志描述的是源码流；ImageIO 优先于 JFIF 采信它，复制到 Platen 的 YCbCr 码流上会解出错色）与 `APP2 "MPF\0"`（多图索引存的是指向源文件的字节偏移，复制后指向垃圾数据）；
+  - 内容等于 `PLATEN_COMMENT` 的 COM 视为 Platen 自己的标记，不进入 `extra_segments`，重复装裱不会叠加。
+- `PhotoSource` 持有 `path`、`metadata`、`icc: Option<IccProfile>`、`exif_app1`、`jpeg: JpegInfo`、`file_bytes`；文件头导入阶段不解码像素。`display_size()` 给出方向修正后的尺寸。
+- `PhotoSource::export_color()` 决定输出色彩编码（见 2.3）；`decode_export_into(bytes, color, dst, pitch)` 把全分辨率照片按显示方向、按输出编码解码进任意 pitch 的目标缓冲（导出时即画布照片窗口）；`decode_export_pixels` 是它的独立缓冲版本，供 `verify --pixels` 使用，保证校验与导出走同一解码路径。
+- `source.rs::list_photos` 仅列出目录下非隐藏、扩展名为 `jpg/jpeg/jpe`（不区分大小写）的普通文件，并按自然序（数字串去前导零后先比长度再比字节，无溢出；其余按 ASCII 小写比较，最后回退原串）排序。CLI 的 `expand_inputs` 展开目录/显式文件后按规范化路径去重，再按同一自然序排序，顺序与 App 胶片条一致。
 
 ### 2.2 EXIF 与 Fujifilm MakerNote（`exif_meta.rs`）
 
@@ -74,28 +89,39 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + 补丁后 EX
 - `0x0131` Software：仅当新字符串长度 +1 ≤ 原有 count 时覆盖（用 `PLATEN_SOFTWARE = "Platen 1.0"`）；
 - 通过 `0x8769` 进入 ExifIFD，并沿 next-IFD 链处理 IFD1。源无 EXIF 时不会凭空创建 EXIF 段。
 
+**EXIF 缩略图（`refresh_thumbnail`）**：源 IFD1 缩略图展示的是未装裱的源图，ImageIO 的 `CreateThumbnailFromImageIfAbsent`、Finder 等会直接拿它当预览，比例和内容都与导出不符。导出时用装裱后的画布超采样生成长边 160 px 的 JPEG（4:2:0、优化 Huffman 表，质量从 85 逐级降到 15 直到放得下）：
+- 缩略图是 TIFF 的最后一块数据（Capture One 与相机的常见布局）时，APP1 随新缩略图伸缩，上限为 64 KB 段长（`MAX_APP1_PAYLOAD = 65533`）；
+- 否则写入原槽位、尾部补零，APP1 长度不变；
+- 两者都放不下时把 IFD0 的 next-IFD 置 0 解除链接，绝不保留未装裱的旧缩略图。
+只改缩略图字节与 `JPEGInterchangeFormatLength`，其余偏移全部保持有效。结果记入 `RenderReport.exif_thumbnail`（`absent` / `replaced` / `removed`）。`exif_raw_dimensions` 在 IFD0 / ExifIFD 都没有尺寸 tag 时返回 `None`。
+
 ### 2.3 ICC 色彩管理（`icc.rs`）
 
-- `IccProfile` 保存原始字节与描述名：描述优先解析 `desc`（v2 `desc`/`text`）与 `mluc`（v4，取 en 或首条记录）tag；解析失败时回退为 `"Unlabeled RGB profile"`。
-- `is_srgb()` 是启发式判断：描述小写包含 `srgb` 且不包含 `p3`。
-- 变换使用 `lcms2`，`PixelFormat::RGB_8`、`Intent::Perceptual`：`srgb_to_self_transform`（sRGB → 源 profile）、`self_to_srgb_transform`（预览用源 profile → sRGB）。
-- **导出**：`resolve_palette(source.icc, [background, ink, muted, hairline])` 把版式定义在 sRGB 设计空间中的 4 个色值转换到源照片的 ICC 编码空间，因此底纸/文字写入 canvas 后，在观看者按源 ICC 解释整张 JPEG 时呈现设计意图中的颜色；照片像素保持源色彩空间原样；最后导出的 ICC 段是源 ICC 的**逐字节原样嵌入**。若源无 ICC 或已是 sRGB，则设计色直接使用。
-- **预览**：方向相反，解码后的像素若源 profile 非 sRGB，则转换到 sRGB 显示；底纸/文字直接使用 sRGB 设计色。
+- `IccProfile` 保存原始字节、描述名与惰性计算的 sRGB 判定：描述优先解析 `desc`（v2 `desc`/`text`）与 `mluc`（v4；记录布局为 lang2 + country2 + len4 + off4，取 en 或首条）tag，tag 数上限 1024 防畸形输入；解析失败回退为 `"Unlabeled profile"`。`color_space()` 读 header 第 16..20 字节（`RGB ` / `GRAY` / `CMYK` / 其它）。
+- `is_srgb()` 是**比色法**：一组探针色（灰阶、原色、底纸色等）经 profile → sRGB 变换后每通道误差 ≤ 1 才算 sRGB。名字只在 lcms 无法解析 profile 时兜底（含 `srgb` 且不含 `linear` / `p3`）。名字判定会把 “Linear sRGB”、“sRGB-elle-V4-g10” 之类当成 sRGB，导致底纸色不转换。
+- `ExportColor`（`source.rs`）决定导出的样本编码与嵌入的 ICC：
+  - `Untagged`：源无 ICC，样本原样，底纸直接用 sRGB 设计色（无 ICC 的 JPEG 本来就按 sRGB 显示），输出不嵌 ICC；
+  - `Source(profile)`：RGB ICC，照片样本保持源空间，底纸/文字色经 `convert_srgb_to_self` 转入源空间，ICC **逐字节原样嵌入**；
+  - `GrayToSrgb(profile)`：GRAY ICC 无法描述暖色底纸，照片经 `SrgbConverter::Gray`（读 R 通道，64K 像素分块，避免整幅翻倍内存）转 sRGB，嵌入 lcms 内置 sRGB profile（`srgb_profile_bytes`）。
+  - CMYK / YCCK 码流、精度 > 8 bit、无损 JPEG、非 RGB/GRAY 的 ICC 一律 `Unsupported`，错误信息说明原因。
+- 变换使用 `lcms2`，`Intent::Perceptual`；`srgb_converter()` 对 sRGB 源返回 `None`（零开销）。
+- **预览**：方向相反，解码后的像素经 `convert_pixels_to_srgb` 转到 sRGB 显示（RGB 与 GRAY profile 都支持）；底纸/文字直接使用 sRGB 设计色。
 
 ### 2.4 版式引擎（`layout.rs`）
 
 `build_layout(meta, opts)` 基于 `oriented_dimensions()` 生成与分辨率无关的 `LayoutPlan`：
 
 - **比例分类**：`ar = w/h`；`panorama`（`ar >= 2.15`）、`portrait`（`ar <= 0.88`）、`square`（非前两者且 `ar < 1.15`）、其余按 classic。
-- **画布与单位**：每种 `FrameStyle` × 比例分类各有 `(side_frac, top_frac)` 左右边距与上边距系数。画布宽 `wc = round_even(w / (1 - 2*side_frac))`（`round_even` 将结果取整并保证为偶数，最小 2 附近）；`side = (wc - iw)/2`；排版单位 `u = wc / 13600`；`top = round(wc * top_frac).max(8)`；照片矩形为 `(photo_x=round(side), photo_y=top, w, h)`；细线宽度 `hairline_width = round(3.0*u).max(2)`。
+- **画布与单位**：每种 `FrameStyle` × 比例分类各有 `(side_frac, top_frac)` 左右边距与上边距系数。边距按**参考宽度** `ref_w = min(w, h * MAX_REFERENCE_ASPECT)`（`MAX_REFERENCE_ASPECT = 3.0`）计算：`wr = round_even(ref_w / (1 - 2*side_frac))`，`side_px = (wr - round(ref_w)) / 2`，实际画布宽 `wc = round_even(iw + 2*side_px)`；排版单位 `u = wr / 13600`；`top = round(wr * top_frac).max(8)`；所有底边/题注尺寸同样以 `wr` 为基准；细线宽度 `hairline_width = round(3.0*u).max(2)`。≤ 3:1 的照片 `ref_w = w`，结果与旧公式逐像素相同；更宽的全景边距不再随长边膨胀（38:1 拼接图改前画布比照片高约 10 倍，3.4 GB 后失败）。`MAX_JPEG_DIMENSION = 65500`：`export_plan` 在解码前检查画布尺寸。
+- **细线间距**：`keyline_gap(canvas_w, frac, stroke) = round(max(canvas_w*frac, 2*stroke))`（Colophon 0.0020、Museum 0.0022），与分辨率无关；预览按比例缩放后与导出几何一致。
 - **底纸 `MatSurface`**（`ALL` 3 种，颜色 sRGB 设计 token）：
   - `ArchivalPaper`（档案纸白，slug `paper`）：bg `#F8F6F1`、ink `#1D1C19`、muted `#6E6960`、hairline `#9C9589`；
   - `CottonRag`（棉浆暖白，slug `rag`）：bg `#FAF8F4`、ink `#211F1B`、muted `#767066`、hairline `#AAA295`；
   - `DarkroomCharcoal`（暗房炭黑，slug `darkroom`）：bg `#151514`、ink `#ECE7DD`、muted `#9A9488`、hairline `#4C4842`。
 - **版式 `FrameStyle`**（`ALL` 3 种）：
-  - `Colophon`（题注，slug `colophon`）：下配重画廊式底纸；左侧衬线体 `No. {:02}` 大号版号 + 下方日期行，右侧机身·镜头行与曝光参数行两列对齐；细线开启时为照片外扩的矩形 keyline。
-  - `Folio`（画册，slug `folio`）：更紧凑的编辑式版心；照片下方一条水平 hairline rule，其下左对齐 `版号 · 日期 · 机身 · 镜头` 单行与右对齐曝光行（SansMedium / Sans）。
-  - `Museum`（美术馆，slug `museum`）：居中博物馆式装裱，版号（衬线居中）、机身·镜头行、日期·曝光信息行三行居中堆叠；细线开启时为照片外扩 keyline。
+  - `Colophon`（画册，slug `colophon`）：下配重画廊式底纸；左侧衬线体 `No. {:02}` 大号版号 + 下方日期行，右侧机身·镜头行与曝光参数行两列对齐；细线开启时为照片外扩的矩形 keyline。
+  - `Folio`（对开，slug `folio`）：更紧凑的编辑式版心；照片下方一条水平 hairline rule，其下左对齐 `版号 · 日期 · 机身 · 镜头` 单行与右对齐曝光行（SansMedium / Sans）。
+  - `Museum`（博物馆，slug `museum`）：居中博物馆式装裱，版号（衬线居中）、机身·镜头行、日期·曝光信息行三行居中堆叠；细线开启时为照片外扩 keyline。
 - **题注与细线开关**：`caption=false` 时不生成任何 `TextRun`，底边留白按各版式无题注公式缩小；`hairline=false` 时 `keyline/rule` 为 `None`。
 - **字号自适应**：每个 `TextRun` 带 `fit_width`，`typography.rs::layout_fitted` 以 2.5% 为步长缩小字号（连同 tracking 按比例）直到宽度适配，下限为原始大小的 80%。
 - `FrameOptions` 默认值：`ArchivalPaper` + `Colophon` + `hairline: true` + `caption: true` + `plate: 1`；`sanitized()` 将 `plate` 钳制为 `max(1)`。`LayoutPlan::scaled(scale)` 用于预览，按比例缩放矩形、细线宽度（最小 1px）、字号、锚点与 fit_width，并保持画布至少 1×1。
@@ -112,23 +138,25 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + 补丁后 EX
   - 若主链为空回退到 `fontdb` 的 generic Serif/SansSerif；所有字体角色最后追加符号/CJK 回退：Helvetica Neue、Arial Unicode MS、PingFang SC、Apple Symbols。去重按字体数据指针 + index。
 - **Shaping**：`shape_text` 按字符在字体链中的首个覆盖字体（`charmap`，空格视为覆盖）切分为共享同一 face 的 run；每个 run 用 `rustybuzz`（LTR，`guess_segment_properties`）做 shaping；`tracking_em` 转成 `tracking = tracking_em * size` 逐字形加到 advance 上（末尾减一次得到精确宽度）。
 - **栅格化**：`draw_runs` 对每个 `PositionedGlyph` 使用 `swash` 的 `Render` + `Source::Outline` + `Format::Alpha`，按 `size` 直接矢量轮廓栅格化（`hint(false)`），由 placement 计算像素位置，以标准 alpha 混合公式（`(dst*(255-a) + color*a + 127)/255`）直接写入交错 RGB8 canvas。颜色角色 `Ink/Muted/Hairline`（Hairline 复用 muted）。
-- `measure_run` 与 `preview_text_run` 用于测量/测试；UI 叠加文字由 GPUI 自身渲染，不经过此模块。
+- UI 叠加文字由 GPUI 自身渲染，不经过此模块。
 
 ### 2.6 合成、编码与组包（`render.rs`、`image.rs`、`jpeg.rs`）
 
-- `compose_plan(plan, photo, palette, min_hairline)`：校验 `photo.width/height` 与 `plan.photo` 取整后的像素尺寸完全一致；新建 canvas 并填充 `palette.background`；`paste_photo` 按取整坐标拷贝照片像素（越界防御裁剪）；`keyline` 用 `draw_keyline` 画四边矩形线（`fill_rect`），`rule` 画水平线；细线宽度取 `plan.hairline_width.round().max(min_hairline)`（导出传 2，预览传 1）；最后 `draw_runs` 绘制全部文字。
+- 导出：`new_canvas(plan, background)` 只给照片窗口以外的区域填底纸（窗口随后被解码覆盖）；`decorate(canvas, plan, palette, min_hairline)` 画 keyline（`draw_keyline`，四边 `fill_rect`）、rule 与全部文字；细线宽度取 `plan.hairline_width.round().max(min_hairline)`（导出传 2，预览传 1）。
+- 预览：`compose_plan(plan, photo, palette, min_hairline)` = 新画布 + 校验照片尺寸与 `plan.photo` 取整矩形一致 + 拷贝照片 + `decorate`，与导出共享同一个 `decorate`。
 - `encode_jpeg`：TurboJPEG 压缩，`set_quality(quality)`，`set_subsamp(Subsamp::None)` 即 4:4:4 色度采样，避免细小题注字与高像素细节在色度下采样中受损。
 - `jpeg::assemble_with_extras(encoded, exif_app1, icc, extras, dpi, comment)`（`assemble` 是 `extras = &[]` 的薄封装）：先 `scan_body` 从 TurboJPEG 输出中找到第一个非 APPn/COM 标记（通常是 DQT）作为图像体，丢弃编码器自带的 APP/COM 段；然后重新拼装：
   1. SOI；
   2. APP0 JFIF v1.01，单位 DPI，`DEFAULT_DPI = 300`；
   3. APP1 Exif（若提供，且 ≤ 65533 字节，否则报 `Metadata` 错误）；
-  4. APP2 ICC_PROFILE 分块（若提供）：单块 payload 最大 `ICC_CHUNK = 65533 - 14 = 65519` 字节，超过 255 块报 `Icc` 错误；ICC 字节原样嵌入；
-  5. `extras`（源 JPEG 的 XMP APP1、IPTC/Photoshop APP13、FlashPix/MPF APP2、其它 APP3..APP15 与源 COM）：在 `0xE0..=0xEF | 0xFE` 范围内且 payload ≤ 65533 字节时按原顺序原样写回；`render_bytes` 传入 `source.jpeg.extra_segments`；
+  4. APP2 ICC_PROFILE 分块（`ExportColor::output_icc()`）：单块 payload 最大 `65533 - 14 = 65519` 字节，超过 255 块报 `Icc` 错误；
+  5. `extras`：仅接受 `0xE0..=0xEF | 0xFE` 且 payload ≤ 65533 字节的段（否则报错而不是静默跳过），按原顺序原样写回；与 `comment` 相同的 COM 跳过；
   6. COM 注释 `PLATEN_COMMENT = "Framed with Platen 1.0"`；
   7. 编码图像体。
-- 组包后再次 `jpeg::parse` 复检 `icc_preserved`（源 ICC 字节 == 输出 ICC 字节）与 `exif_preserved`（`exif_equivalent` 比对机身/镜头/焦距/光圈/快门/ISO/日期/作者/版权/Film Simulation 等关键字段，并确认源有尺寸 tag 时输出尺寸 tag 已被更新为画布尺寸），结果写入 `RenderReport`。
-- 常量：`PLATEN_SOFTWARE = "Platen 1.0"`、`DEFAULT_DPI = 300`、`DEFAULT_QUALITY = 96`。`render_file` 读取整文件 → `PhotoSource::from_bytes` → `render_bytes`，并覆盖 `total_ms` 为包含读文件在内的总耗时；输出父目录不存在时自动 `create_dir_all`。
-- `RenderReport` 记录源/输出尺寸与 MP、surface/style/hairline/caption/plate/quality、ICC/EXIF 存在与保留状态、字节数、各阶段耗时（decode/compose/encode/assemble/write/total，毫秒）与进程峰值 RSS（`peak_rss_mb` 来自 `getrusage(RUSAGE_SELF).ru_maxrss`，macOS 上单位为字节）。`render.rs` 的 `peak_rss_mb` 是进程级峰值，非单任务内存。
+- 组包后再次 `jpeg::parse` 复检 `icc_preserved`（输出 ICC == `ExportColor::output_icc()`）与 `exif_preserved`（`exif_equivalent` 语义比对机身/镜头/焦距/光圈/快门/ISO/日期/作者/版权/Film Simulation，并确认源有尺寸 tag 时输出尺寸 tag 已更新为画布尺寸；不受缩略图替换影响）。
+- `write_atomic(path, bytes)`：同目录 `.name.<pid>-<seq>.platen-tmp` 写完后 `rename`，失败时删除临时文件；中断不会在目标名下留下截断的 JPEG，读者只会看到旧文件或新文件。CLI 的 preview 与 manifest 也走它。`same_file(a, b)` 按 `(dev, ino)` 判定（覆盖 `./` 别名、硬链接、大小写不敏感卷上的大小写变体）。
+- 常量：`PLATEN_SOFTWARE = "Platen 1.0"`、`DEFAULT_DPI = 300`、`DEFAULT_QUALITY = 96`、`EXIF_THUMB_LONG_EDGE = 160`。`render_file` 读取整文件 → `PhotoSource::from_bytes` → `render_bytes`，`total_ms` 包含读文件。
+- `RenderReport` 记录源/输出尺寸与 MP、surface/style/hairline/caption/plate/quality、ICC/EXIF 存在与保留状态、`export_color`（如 `Adobe RGB (1998) (verbatim)`、`… → sRGB`、`untagged (no ICC)`）、`exif_thumbnail`、`dropped_segments`、字节数、各阶段耗时（decode/compose/encode/assemble/write/total，毫秒）与进程峰值 RSS（`getrusage(RUSAGE_SELF).ru_maxrss`，进程级而非单任务）。
 
 ## 3. 预览解耦（`preview.rs` + `app.rs`）
 
@@ -136,49 +164,47 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + 补丁后 EX
 
 - **常量**：`DISPLAY_BASE_LONG_EDGE = 2400`（UI 预览用照片缓冲的长边）、`PREVIEW_SHEET_WIDTH = 2000`（合成预览整张长边宽度，2x Retina 下接近画布 1:1）、`THUMB_LONG_EDGE = 256`（底片条缩略图）。
 - **DCT 缩放解码**：`display_image_from_bytes(data, icc, orientation, target_long_edge)` 调用 `image::decode_jpeg_scaled_rgb`；`choose_scaling_factor` 遍历 `Decompressor::supported_scaling_factors()`，在比例 ≤ 1.0 且缩放后长边 ≥ 目标的候选中选择“最小但仍覆盖目标”的缩放因子（比暴力缩放省大量解码时间），随后应用 EXIF 方向、用 `fast_image_resize` 的 Lanczos3 卷积缩放到精确目标长边（保持比例、最小 1px），最后仅当源 ICC 非 sRGB 时用 lcms2 转到 sRGB。
-- **预览合成**：`render_preview(base_srgb, meta, opts, sheet_width)` 调用与导出完全相同的 `build_layout`，按 `scale = min(sheet_width / full.canvas_w, 1.0)`（**从不放大**）得到 `plan.scaled(scale)`，将 sRGB base 用 Lanczos3 resize 到 `plan.photo` 取整矩形，再用 sRGB `ResolvedPalette` 与 `min_hairline = 1` 调用同一个 `compose_plan`。因此版式几何与导出严格同源，只是分辨率与色彩空间不同。
+- **预览合成**：`render_preview(base_srgb, meta, opts, sheet_width)` 调用与导出完全相同的 `build_layout`，按 `scale = min(sheet_width / full.canvas_w, 1.0)`（**从不放大**；`display_image_from_bytes` 同样只缩小，小图不会被放大到 2400 / 256 px）得到 `plan.scaled(scale)`，将 sRGB base 用 Lanczos3 resize 到 `plan.photo` 取整矩形，再用 sRGB `ResolvedPalette` 与 `min_hairline = 1` 调用同一个 `compose_plan`。因此版式几何与导出严格同源，只是分辨率与色彩空间不同。
 - **缩略图**：`render_thumbnail` 即 `display_image_from_bytes(..., THUMB_LONG_EDGE)`，快速生成 sRGB 底片缩略图。
-- **应用侧缓存与刷新**：`PlatenApp` 保存 `base_cache: VecDeque<(PathBuf, Arc<RgbImage>)>`，容量 `BASE_CACHE_CAP = 3`；`cache_base` 先移除同路径旧项再 `push_back`，超过 3 项从队首淘汰（即按最近使用的 3 张照片做 LRU）。`request_preview` 先用 `PreviewKey`（path + surface + style + hairline + caption + plate）比对当前预览，key 相同则直接返回；否则递增 `preview_seq`，在 `cx.background_spawn` 后台任务中命中缓存则只合成，未命中才读文件 + 解码 base（随后回填缓存），再按 `PREVIEW_SHEET_WIDTH` 合成。UI 线程更新时检查 `folder_seq`（文件夹未被切换）与 `preview_seq`（结果仍是最新一次请求），过期结果直接丢弃；预览就绪前画布显示“正在显影”占位，切换照片后旧预览（路径不匹配）以 0.32 透明度显示为 stale 状态。
+- **应用侧缓存与刷新**：`PlatenApp` 保存 `base_cache: VecDeque<(PathBuf, Arc<RgbImage>)>`，容量 `BASE_CACHE_CAP = 3`；`cache_base` 先移除同路径旧项再 `push_back`，超过 3 项从队首淘汰（即按最近使用的 3 张照片做 LRU）。`request_preview` 先用 `PreviewKey`（path + surface + style + hairline + caption + plate）比对当前预览，key 相同则直接返回；否则递增 `preview_seq`，在 `cx.background_spawn` 后台任务中命中缓存则只合成，未命中才读文件 + 解码 base（随后回填缓存），再按 `PREVIEW_SHEET_WIDTH` 合成。后台任务在读文件/解码前检查共享的 `preview_latest: Arc<AtomicU64>`，已被新请求取代的任务直接放弃（快速连按 `←/→` 不会排队解码一串 100MP 图）；UI 线程更新时再检查 `folder_seq` 与 `preview_seq`，过期结果直接丢弃；预览就绪前画布显示“正在显影”占位，切换照片后旧预览（路径不匹配）以 0.32 透明度显示为 stale 状态。
 
 ## 4. 批量导出（`batch.rs`）
 
-- `plan_jobs(inputs, out_dir, variants, out_names)` 为每个输入 × 每个 variant 生成 `BatchJob { input, output, options }`：
-  - 单 variant 时使用 `output_file_name`（`<stem>__<surface>__<style>[-plain].jpg`）；
-  - 多 variant 且未指定 `out_names` 时用 `<stem>__<surface slug>__<style slug>[-plain].jpg`；
-  - 用 `HashMap<String, usize>` 统计同名次数做确定性去重：单 variant 重名追加 `-<count>`；多 variant 重名时重新拼接名称并再次去重（`-<c2>`）；
-  - 每个 job 的 options 都会 `sanitized()`（plate ≥ 1）。
-- `run_batch(jobs, quality, threads, progress)`：创建独立的有界 rayon 线程池 `rayon::ThreadPoolBuilder::new().num_threads(workers)`（`workers = threads.max(1).min(total.max(1))`，线程名 `platen-export-{i}`），`pool.install` 内 `into_par_iter().enumerate()` 并行跑 `render_file`。每个任务独立完成解码/合成/编码，峰值内存由 worker 数而非批大小决定。通过 `AtomicUsize` 计数并在每个任务完成时调用 `progress(BatchProgress { done, total, label, ok, elapsed_ms })`（回调发生在 worker 线程，需自行保证线程安全）。结果按任务序号收集后拆分为 `outputs` / `errors`，返回 `BatchSummary`（total/succeeded/failed/workers/wall_ms/peak_rss_mb/output_bytes/outputs/errors）。输出目录为第一个 job 的父目录（`create_dir_all`），`render_file` 也会为每个输出建父目录。
-- `inspect_folder(dir)`：仅头部解析列出目录照片（导入延迟演示用）。
+- `variant_specs(inputs, variants, first_plate)`：输入 × variant（input-major），版号按输入位置从 `first_plate` 递增——与 App 胶片条 `idx + 1` 同一规则。
+- `plan_jobs(specs, out_dir)` 为每个 `(input, options)` 生成 `BatchJob { input, output, options.sanitized() }`，顺序与 specs 一致：文件名为 `output_file_name`（`<stem>__<surface>__<style>[-plain].jpg`）；用小写化的 `HashSet` 登记已用名，任何冲突（同 stem 的 `A.jpg` + `A.jpeg`、或仅大小写不同——在默认大小写不敏感的 APFS 上是**同一个文件**）取最小可用的 `-2`、`-3`… 后缀，最终名字也登记，后续任务不会再撞上。CLI batch、App 导出全部、App 导出当前都用它命名。
+- `run_batch(jobs, quality, threads, progress)`：创建独立的有界 rayon 线程池（`workers = threads.max(1).min(total.max(1))`，线程名 `platen-export-{i}`），`pool.install` 内 `into_par_iter().enumerate()` 并行跑 `render_file`。每个任务独立完成解码/合成/编码，峰值内存由 worker 数而非批大小决定（每个 100MP worker 约 0.6 GB）。通过 `AtomicUsize` 计数并在每个任务完成时调用 `progress(BatchProgress { done, total, label, ok, elapsed_ms })`（回调发生在 worker 线程）。结果按任务序号收集后拆分为 `outputs` / `errors`，返回 `BatchSummary`（total/succeeded/failed/workers/wall_ms/peak_rss_mb/output_bytes/outputs/errors）；`outputs` 中每条 `RenderReport` 带实际 `plate`，可直接驱动 `verify`。
 
 ## 5. 导出校验（`verify.rs`）
 
-`verify_export(input, output, opts, check_pixels)` 只读头部（`read_jpeg_head`）解析两端容器与元数据，重算期望版式并输出 `VerifyReport { ok, checks: Vec<VerifyCheck>, ... }`，全部 check 通过才 `ok = true`。实际检查项：
+`verify_export(input, output, opts, check_pixels)` 读两端头部解析容器与元数据，重算期望版式并输出 `VerifyReport { ok, checks: Vec<VerifyCheck>, ... }`，全部 check 通过才 `ok = true`。期望值与导出共享 `export_plan` / `ExportColor`，不各自重新推导。检查项：
 
 1. `dimensions`：输出 SOF 宽高 == 期望画布 `plan.canvas_w × plan.canvas_h`。
-2. `icc_profile_bytes`：源与输出 APP2 ICC 原始字节逐一相等（两者都无 ICC 视为通过，一侧有一侧无则失败）。
-3. `extra_metadata_segments`：源与输出的 `extra_segments`（XMP/IPTC/FlashPix/其它 APPn/源 COM）完全相等；比较时忽略导出附加的那一条 Platen COM（若源本身也带相同 COM 则不忽略）。
-4. `exif_capture_fields`：Make、Model、LensModel、FocalLength、FNumber、ExposureTime、ISO、DateTimeOriginal、Artist、Copyright、SerialNumber、FilmSimulation 与源逐字段一致（`None` 也参与比较）；Orientation 要求输出为 1（导出像素已按源 Orientation 旋转为正向，元数据归一化；`build_layout` 前同样将宽高换算为显示方向且 `orientation = 1`，避免对旋转源图二次旋转）。
-5. `exif_dimension_tags`：源 EXIF 带有 IFD0/ExifIFD 尺寸 tag（`exif_raw_dimensions` 非 `(0, 0)`）时，输出尺寸 tag 必须等于画布尺寸；源 EXIF 无尺寸 tag（或源无 EXIF）时，输出也不应出现尺寸 tag（`exif_raw_dimensions` 返回 `(0, 0)` 视为无尺寸 tag）。
+2. `icc_profile_bytes`：输出 ICC == `ExportColor::output_icc()`（RGB 源逐字节等于源 ICC；灰度源为 sRGB；无 ICC 源输出也无 ICC）。
+3. `extra_metadata_segments`：源与输出的 `extra_segments` 直接相等（两侧的 Platen COM 与 codestream 绑定段在解析时就已分离），detail 中列出按策略丢弃的段。
+4. `exif_capture_fields`：Make、Model、LensModel、FocalLength、FNumber、ExposureTime、ISO、DateTimeOriginal、Artist、Copyright、SerialNumber、FilmSimulation 与源逐字段一致；EXIF 存在性两侧一致；有 EXIF 时 Orientation 必须为 1（像素已按显示方向写出）。
+5. `exif_dimension_tags`：源 EXIF 带尺寸 tag（`exif_raw_dimensions` 为 `Some`）时输出必须等于画布尺寸；源无尺寸 tag 时输出也不应出现。
 6. `fujifilm_makernote`：Film Simulation 字段一致（两者都 `None` 视为通过）。
-7. `jfif_density_300dpi`：输出 APP0 JFIF density 必须为 `(1, 300, 300)`（单位 DPI、X=Y=300）。
-8. `photo_region_psnr`（仅 `check_pixels = true`，CLI `--pixels`）：全量读取输入输出，按源 Orientation 解码并取向源图，全量解码输出图，在 `plan.photo` 取整矩形内（宽高裁剪到源与输出可用范围）逐像素计算 RGB PSNR（`photo_region_psnr`，MSE 接近 0 时返回 99.0），阈值 36.0 dB。校验位置是“照片区域”，不含底纸/文字区域。
+7. `jfif_density_300dpi`：输出 APP0 JFIF density 必须为 `(1, 300, 300)`。
+8. `mat_surface_color`：以 1/8 DCT 缩放解码输出，在顶部底纸带取均值，与 `ExportColor::palette(surface).background` 比较，容差 ±4。旧版不查底纸颜色，换错底纸也会 PASS。
+9. `photo_region_psnr`（仅 `check_pixels = true`，CLI `--pixels`）：源图经 `decode_export_pixels`（与导出同一解码/取向/色彩路径），输出全量解码，在 `plan.photo` 取整矩形内计算 RGB PSNR，阈值 36.0 dB；区域为空时返回 0（判失败而不是满分）。
 
 ## 6. CLI（`crates/platen-cli/src/main.rs`，二进制 `platen`）
 
-`clap` derive 定义，参数 `--surface paper|rag|darkroom`（默认 paper）、`--style colophon|folio|museum`（默认 colophon）、`--no-hairline`、`--no-caption`、`--plate N`（render/preview/verify，默认 1）。子命令：
+`clap` derive 定义，参数 `--surface paper|rag|darkroom`（默认 paper）、`--style colophon|folio|museum`（默认 colophon）、`--no-hairline`、`--no-caption`、`--plate N`（render/preview/verify 为该张版号；batch 为第一张的版号，默认 1）。子命令：
 
-- `inspect <paths...> [--json]`：路径可为文件或目录；文本模式打印尺寸/MP/比例、相机与镜头、曝光行、日期与 offset、作者/版权、ICC 描述/字节/分块数、EXIF 存在性、Software、序列号、Film Simulation 及 grain/color chrome；JSON 模式输出数组（含完整 `PhotoMetadata`、file_bytes、icc_*、has_exif、jfif_density）。
+- `inspect <paths...> [--json]`：路径可为文件或目录；文本模式打印尺寸/MP/比例、相机与镜头、曝光行、日期与 offset、作者/版权、ICC 描述/字节/分块数、EXIF 存在性、Software、序列号、Film Simulation 及 grain/color chrome；JSON 模式输出数组（含完整 `PhotoMetadata`、file_bytes、icc_*、has_exif、jfif_density、`export_color`、`carried_segments`、`dropped_segments`）；文本模式同样打印导出色彩决策与会被丢弃的段。
 - `preview <input> -o <output>`（默认 `--width 2000`=`PREVIEW_SHEET_WIDTH`、`--quality 95`）：以 2400px base + `render_preview` 生成 sRGB 预览 JPEG（4:4:4），stderr 打印 base/compose/total 毫秒数。
 - `render <input> -o <output>`（默认 `--quality 96`、`--plate 1`）：全分辨率导出 `render_file`，文本或 `--json` 输出 `RenderReport`。
-- `batch <inputs...> -o <out_dir>`：`--all-surfaces` / `--all-styles` 可展开为 3×3 variant 矩阵；`--quality 96`；`--jobs N`（默认 `available_parallelism().clamp(2, 6)`，与 App 一致，控制 100MP 导出的内存上限）；`--manifest <path>` 写出 `BatchSummary` JSON；`--quiet` 关闭逐张进度（非 quiet 时逐行打印到 stderr）；任一 job 失败则最终返回错误。
+- `batch <inputs...> -o <out_dir>`：输入按规范化路径去重、自然序排序；`variant_specs` + `plan_jobs` 生成任务；`--all-surfaces` / `--all-styles` 可展开为 3×3 variant 矩阵；`--plate N` 为第一张的版号；`--quality 96`；`--jobs N`（1..=64，默认 `available_parallelism().clamp(2, 6)`，与 App 一致）；`--manifest <path>` 写出 `BatchSummary` JSON；`--quiet` 关闭逐张进度（非 quiet 时逐行打印到 stderr）；任一 job 失败则最终返回错误。
 - `verify <input> <output>`：按与导出相同的 surface/style/hairline/caption/plate 复算期望并运行 `verify_export`；`--pixels` 启用 PSNR，`--json` 输出 `VerifyReport`；失败时非零退出。
-- `bench <dir>`：依次测量 头部导入（`PhotoSource::from_path`）、全目录缩略图（rayon 池）、最大照片 3 次 base 解码、3 底纸 × 3 版式共 9 次 2000px 预览合成、单张最大照片全分辨率导出、以及全目录批处理；`--out-dir` 缺省为系统临时目录下 `platen-bench-out`；`--json` 输出完整测量 JSON（字段含 import/thumbnails/preview_base_decode_srgb/preview_compose_2000px/single_export/single_output_mp_per_s/batch）。具体数值取决于机器与样本，本文档不记录任何基准数字。
+- `bench <dir>`：依次测量 头部导入（`PhotoSource::from_path`）、全目录缩略图（rayon 池）、最大照片 3 次 base 解码、3 底纸 × 3 版式共 9 次 2000px 预览合成、单张最大照片全分辨率导出、以及全目录批处理；`--out-dir` 缺省为系统临时目录下 `platen-bench-out`；`--json` 输出完整测量 JSON（字段含 import/thumbnails/preview_base_decode_srgb/preview_compose_2000px/single_export/single_output_mp_per_s/batch）；`--surface` 可选；目录中没有可读照片时报错退出。具体数值取决于机器与样本，本文档不记录任何基准数字。
 
 ## 7. GPUI 桌面应用（`crates/platen-app`）
 
 ### 7.1 入口（`src/main.rs`）
 
-- 参数解析：`--folder|-f <dir>`、`--out|-o <dir>`，或首个非 `-` 开头的位置参数作为 folder。folder 缺省：若 `./test` 存在则用它，否则当前目录；export dir 缺省为 `./exports`。
+- 参数解析：`--folder|-f <dir>`、`--out|-o <dir>`，或首个非 `-` 开头的位置参数作为 folder。folder 缺省：`./test` 存在则用它；从 Finder 启动（cwd 为 `/`）时用 `~/Pictures`（不存在则 `$HOME`）；否则当前目录。`--out` 给出时导出目录固定（`ExportTarget::Fixed`），否则为 `ExportTarget::BesideFolder`：`<当前文件夹>/Platen Exports`，切换文件夹后随之变化。
+- `QuitMode::LastWindowClosed`：关闭唯一的窗口即退出进程，不会在 Dock 留下无窗口、无法重新打开的进程。
 - `gpui_kit::actions!` 声明动作：`PrevPhoto, NextPhoto, SetPaper, SetRag, SetDarkroom, CycleStyle, ToggleHairline, ToggleCaption, ExportCurrent, ExportAll, OpenFolder, ToggleFocus, ExitFocus, QuitApp`。
 - 窗口：`gpui_kit::open_window`，初始 `1480 × 920` 居中，透明标题栏（`appears_transparent: true`，traffic light 位于 `(18, 18)`），`app_owns_titlebar_drag: true`；标题 “Platen”；应用菜单（“Platen”、“显示”）与快捷键绑定都在 `main.rs` 中定义，key context 为 `Platen`（在 `app.rs` 根元素上 `.key_context("Platen")`）。
 
@@ -205,19 +231,19 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + 补丁后 EX
 
 ### 7.2 状态模型（`src/app.rs`）
 
-`PlatenApp` 字段：`folder`、`export_dir`、`photos: Vec<PhotoEntry>`（path、file_name、meta、icc_desc、has_icc、`thumb: Option<Arc<RenderImage>>`）、`selected`、`surface`（默认 ArchivalPaper）、`style`（默认 Colophon）、`hairline: true`、`caption: true`、`focus_mode`、`focus_handle`、`strip_scroll: ScrollHandle`、`preview: Option<PreviewImage>`（image/width/height/key）、`preview_seq`、`preview_loading`、`preview_error`、`folder_seq`、`base_cache`（容量 3）、`export_state: ExportState`、`export_seq`、`notice`、`folder_error`。
+`PlatenApp` 字段：`folder`、`export_target`、`photos: Vec<PhotoEntry>`（path、file_name、meta、icc_desc、has_icc、`thumb: Option<Arc<RenderImage>>`）、`selected`、`surface`（默认 ArchivalPaper）、`style`（默认 Colophon）、`hairline: true`、`caption: true`、`focus_mode`、`focus_handle`、`strip_scroll: ScrollHandle`、`preview: Option<PreviewImage>`（image/width/height/key）、`preview_seq`、`preview_latest`（与后台任务共享的最新预览序号）、`preview_loading`、`preview_error`、`folder_seq`、`base_cache`（容量 3）、`export_state: ExportState`、`export_seq`、`export_inflight`（旧文件夹的导出仍在后台收尾时阻止新导出）、`notice`、`folder_error`。
 
 界面常量：`TITLEBAR_H = 50`、`STATUS_H = 30`、`STRIP_W = 124`、`INSPECTOR_W = 302`、`CANVAS_PAD = 44`、`QUALITY = 96`、`BASE_CACHE_CAP = 3`。
 
 - `load_folder`：递增 `folder_seq / preview_seq / export_seq`（使旧异步任务全部失效），清空照片/预览/缓存/滚动条/导入错误/提示，并将导出状态复位为 `Idle`。同步遍历 `list_photos` 并对每张 `PhotoSource::from_path` 仅做头部解析（失败的文件被跳过）；若无可用照片设置 `folder_error = "{dir} 里没有可读取的 JPEG 照片"`；否则调用 `spawn_thumbnails` 与 `request_preview`。UI 线程只做头部元数据扫描，不阻塞在大图解码上。
-- `spawn_thumbnails`：为每张照片 `cx.spawn` 一个异步任务，在 `cx.background_spawn` 中读取文件并 `render_thumbnail`，回到 UI 线程时检查 `folder_seq` 与索引对应 path 未变化后才写入 `entry.thumb`。
+- `spawn_thumbnails`：`THUMB_WORKERS = 4` 个后台循环共享一个 `AtomicUsize` 队列游标，按胶片条顺序读取文件并 `render_thumbnail`（数百张照片不会一次排出数百个任务、同时占用数百份解码内存）；回到 UI 线程时检查 `folder_seq` 与索引对应 path 未变化后才写入 `entry.thumb`。
 - `frame_options(idx)`：`plate = idx + 1`（当前照片在列表中的序号即版号），并 `sanitized()`。
 - `select_index`：钳制索引、忽略重复选择、更新 `selected`、设置 `preview_loading`、`strip_scroll.scroll_to_item(idx)`、调用 `request_preview`。`prev/next` 在首尾回绕。
 - 预览异步：`request_preview` 以 `PreviewKey` 去重、递增 `preview_seq`、读取 base 缓存；后台任务内完成“命中缓存则复用/未命中则头部解析+读文件+DCT 缩放解码 base”以及 `render_preview`；UI 线程用 `folder_seq` 与 `preview_seq` 双重 guard 丢弃过期结果，仅在最新序列上写入 `preview` / `preview_error`，新 base 回填 `cache_base`。
 - 表面与版式切换（`set_surface/set_style/cycle_style/toggle_hairline/toggle_caption`）：更新对应字段后立刻 `request_preview`（几何/调色变化只触发 2000px 预览重合成，base 命中缓存时不重新解码）。
 - **导出状态机 `ExportState`**：`Idle` → `Running { done, total, label, started }` → `Finished { ok, message }`。`start_export_current` 与 `start_export_all` 在照片为空或已处于 `Running` 时直接忽略（防止重入/并发出两份导出）。
-  - 导出当前：输出路径 `default_output_path(export_dir, input, opts)`，后台 `create_dir_all` + `render_file(..., QUALITY=96)`；完成后 `export_state = Finished`（消息形如 `{name} · {w} × {h} · {secs}s`）并设置 `notice = "已导出到 {path}"`；失败则 `Finished { ok: false, message: "导出失败：{err}" }`。
-  - 导出全部：为每张照片按其序号 plate 生成 `BatchJob`，线程数为 `available_parallelism().clamp(2, 6)`；用 `Arc<Mutex<Option<BatchProgress>>>` 作为进度槽，`run_batch` 的进度回调写入最新进度；UI 线程另起一个“进度排空”异步循环，每约 90 ms（`background_spawn(sleep 90ms)`）取走槽内进度并更新 `Running` 中的 done/total/label 与 `cx.notify()`，直到 `export_seq` 改变或状态不再为 `Running` 时退出；批处理完成消息形如 `已导出 {succeeded} / {total} 张 · {secs}s · 峰值 {rss} MB`，有失败时 `ok = false` 且 `notice` 报告失败张数与首个错误。
+  - 导出当前：输出路径取自对整条胶片条 `plan_jobs` 的第 `idx` 项（与“导出全部”同名，同 stem 的 `A.jpg` / `A.jpeg` 分别导出不会互相覆盖），后台 `create_dir_all` + `render_file(..., QUALITY=96)`；完成后 `export_state = Finished`（消息形如 `{name} · {w} × {h} · {secs}s`）并设置 `notice = "已导出到 {path}"`；失败则 `Finished { ok: false, message: "导出失败：{err}" }`。
+  - 导出全部：`plan_jobs(export_specs(), export_dir)`，每张照片按其序号 plate，线程数为 `available_parallelism().clamp(2, 6)`；用 `Arc<Mutex<Option<BatchProgress>>>` 作为进度槽，`run_batch` 的进度回调写入最新进度；UI 线程另起一个“进度排空”异步循环，每约 90 ms（`background_spawn(sleep 90ms)`）取走槽内进度并更新 `Running` 中的 done/total/label 与 `cx.notify()`，直到 `export_seq` 改变或状态不再为 `Running` 时退出；批处理完成消息形如 `已导出 {succeeded} / {total} 张 · {secs}s · 峰值 {rss} MB`，有失败时 `ok = false` 且 `notice` 报告失败张数与首个错误。
   - `export_seq` 在切换文件夹与每次启动导出时递增；异步结果与进度循环均以它为 guard，旧导出的迟到结果不会污染新状态。
 - `open_folder`：`cx.prompt_for_paths`（仅目录、单选、提示“选择照片文件夹”），成功后 `load_folder`。
 
@@ -251,11 +277,12 @@ gpui = { path = "vendor/gpui" }
 
 - `scripts/make_icon.sh`：若 `assets/icon.svg` 不存在则写入内置 SVG（暖黑圆角方形 `#121211`、内嵌米白纸面 `#F8F6F1`、单条细沙色 keyline `#D8C5A3`、无文字），优先使用 `/opt/homebrew/bin/magick`（可用 `MAGICK` 环境变量覆盖）渲染 `assets/AppIcon-1024.png`，再用 `sips` 生成 `AppIcon.iconset` 全部尺寸（16/32/128/256/512 及 @2x），`iconutil -c icns` 输出 `assets/AppIcon.icns`。
 - `scripts/bundle.sh`：默认执行 `cargo build --release -p platen-app`（`SKIP_BUILD=1` 可跳过并复用 `target/release/platen-app`），在 `dist/Platen.app` 生成 `Contents/MacOS/Platen`、`Contents/Resources/AppIcon.icns`（仅当 `assets/AppIcon.icns` 存在，缺失不报错）与 `Contents/Info.plist`（Bundle ID `studio.platen.app`、可执行文件 `Platen`、`LSMinimumSystemVersion 13.0`、`NSHighResolutionCapable true`、`NSPrincipalClass NSApplication`、`CFBundleShortVersionString 0.1.0`、`CFBundleIconFile AppIcon`）；若系统有 `codesign` 则执行 ad-hoc 签名 `codesign --force --deep -s - dist/Platen.app`。`dist/` 已在 `.gitignore` 中忽略。
-- 应用在 bundle 内运行时 `std::env::current_dir()` 通常为用户启动目录，因此通过 Finder 启动时默认会尝试当前目录的 `test/` 或当前目录作为照片文件夹，导出到当前目录的 `exports/`；推荐用命令行参数 `--folder` / `--out` 显式指定（详见 `docs/QA_CHECKLIST.md`）。
+- 从 Finder 启动 `.app` 时进程 cwd 为 `/`，默认打开 `~/Pictures`，导出到所选文件夹下的 `Platen Exports/`；命令行 `--folder` / `--out` 可覆盖。
+- `scripts/check.sh`：`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、release CLI 构建与 `smoke_test.sh`。
 
 ## 10. 错误模型与边界
 
 - `platen-core/src/error.rs` 定义 `Error` 枚举：`Io`、`Jpeg(String)`、`Unsupported { path, reason }`、`Metadata`、`Icc`、`Typography`、`InvalidInput`，并从 `turbojpeg::Error` / `lcms2::Error` 自动转换；库内统一返回 `Result<T> = std::result::Result<T, Error>`。
-- 当前仅支持 JPEG 输入（`jpg/jpeg/jpe`）；非 JPEG 或损坏文件在 CLI 中会以错误退出，在应用中导入阶段被跳过、预览阶段记录 `preview_error`。
-- 所有输出通过 `std::fs::write` 直接写入目标路径（同名文件会被覆盖）；应用与 CLI 的默认命名规则相同，批处理通过去重后缀避免同一批次内互相覆盖。
+- 当前仅支持 8 位 RGB / 灰度 JPEG 输入（`jpg/jpeg/jpe`）；CMYK/YCCK、>8 bit、无损 JPEG 以 `Unsupported` 报清楚原因；非 JPEG 或损坏文件在 CLI 中会以错误退出，在应用中导入阶段被跳过、预览阶段记录 `preview_error`。
+- 所有输出经 `write_atomic` 原子替换目标文件（同名覆盖，但不会出现截断文件）；拒绝覆盖源照片；应用与 CLI 共用 `plan_jobs` 命名与去重。
 - `panic = "abort"`（release），应用无持久化状态/无项目文件格式：每次启动按命令行或默认目录重新扫描。

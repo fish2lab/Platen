@@ -7,6 +7,42 @@
 
 ---
 
+## 第二轮验收（2026-12-19，commits `9057081` · `5df4d7f` · `121f7e8`）
+
+基线 `237da35`。方法：真实 `test/` 照片 + 合成边界样本（APP14、MPF、灰度 ICC、CMYK、38:1 全景、1 MiB 段边界、8 种方向、大小写冲突）在旧/新 release 二进制上对照运行，并用 ImageIO（`CGImageSource`）、exiftool 做外部判读；App 用 gpui-kit driver 模式实操并截图。每个缺陷在 `crates/platen-core/tests/acceptance.rs` 有回归测试，关键修复用变异测试确认（把实现改回旧行为，15/15 被测试抓住）。
+
+| # | 缺陷（旧行为，实测） | 修复 |
+| --- | --- | --- |
+| R1 | **Adobe APP14 被原样复制**到 Platen 的 YCbCr 码流上；ImageIO 优先采信 APP14 的颜色变换标志：合成样本导出后纸白底纸读成 (246,126,130)、橙红照片读成 (97,89,200) | APP14 与 MPF 归为 codestream 绑定段，丢弃并写入 `dropped_segments`；修复后 (247,246,241) / (199,60,29) |
+| R2 | **MPF 索引被复制**，其偏移指向源文件，输出里是悬空指针 | 同 R1 |
+| R3 | EXIF IFD1 缩略图仍是未装裱的源图，ImageIO / Finder 显示比例和内容都不对 | `refresh_thumbnail`：用装裱画布重新生成；缩略图在 TIFF 末尾时 APP1 伸缩（65:24 全景源缩略图仅 1080 B，首版原位方案只能删除），否则原位写入，放不下解除链接 |
+| R4 | 灰度 ICC 源图导出失败：`ICC profile error: Could not create the object` | `ExportColor::GrayToSrgb`：转 sRGB 并嵌入 sRGB |
+| R5 | CMYK 源图报 libjpeg 的 `Unsupported color conversion request` | 读头即拒绝并说明原因（CMYK/YCCK、>8 bit、无损） |
+| R6 | sRGB 判定靠名字，“Linear sRGB” 等会被当作 sRGB，底纸色不转换 | 比色法探针判定；顺带修正 v4 `mluc` 记录布局解析 |
+| R7 | 输出路径与源相同（含 `./` 别名、硬链接）时直接覆盖源照片 | `same_file`（dev/ino）拒绝 |
+| R8 | 非原子写入，中断会留下截断 JPEG | `write_atomic`：临时文件 + rename（导出、preview、manifest） |
+| R9 | 38:1 全景：底纸按画布宽度成比例，画布比照片高约 10 倍，峰值 3.4 GB 后在编码时以 `Maximum supported image dimension is 65500 pixels` 失败 | 参考宽度按 3:1 封顶；解码前检查 65500 px 上限；修复后 58614×2624，514 MB，0.39 s |
+| R10 | 批量命名只按完全相同的名字去重；`A.jpg` + `a.jpeg` 在大小写不敏感的 APFS 上被两个 worker 并发写同一文件 | `plan_jobs` 小写登记，CLI 与 App 共用 |
+| R11 | CLI batch 版号恒为 1，与 App 胶片条（`idx + 1`）不一致 | `variant_specs` 按自然序编号，`--plate` 指定首张；manifest 记录实际版号 |
+| R12 | 1 MiB 头部恰好切在段边界时“解析成功”，其后的 ICC 分块 / XMP 静默丢失 | 只有扫描到 SOS 或读完整个文件才采用头部 |
+| R13 | 对 Platen 输出再装裱会叠加第二条 Platen COM | 解析时识别并剔除自己的 COM |
+| R14 | `verify` 不查底纸颜色，换错底纸也 PASS | 新增 `mat_surface_color`（±4） |
+| R15 | 版式标签 Colophon=“题注” 与细节开关“题注”同名 | 画册 / 对开 / 博物馆 |
+| R16 | keyline 间距用固定像素，预览缩放后与导出几何不一致 | 按画布宽度比例 + 2×线宽下限 |
+| R17 | App 关闭窗口后进程留在 Dock 中，无窗口且无法重开 | `QuitMode::LastWindowClosed` |
+| R18 | App 默认导出到 `cwd/exports`；从 Finder 启动时 cwd 为 `/`，导出写不进去 | 默认 `<当前文件夹>/Platen Exports`；Finder 启动默认打开 `~/Pictures` |
+| R19 | App 快速连按 `←/→` 时每次请求都会完整解码一张 100MP 图 | 共享最新序号，过期任务在读文件前放弃 |
+| R20 | App 每张照片一个缩略图任务（旧 P2-6 的一半） | 4 个 worker 共享队列 |
+| R21 | App “导出当前”不走冲突去重：`A.jpg`、`A.jpeg` 逐张导出互相覆盖（“导出全部”则会加 `-2`） | 与“导出全部”共用 `plan_jobs` 命名；driver 实测得到两个文件 |
+| R22 | 小图预览/缩略图被放大到 2400 / 256 px | 只缩小不放大 |
+| R23 | CLI 显式输入 `test/A.jpg` 与 `./test/A.jpg` 被视为两张照片，渲染两次并生成 `-2` | 按规范化路径去重 |
+
+**内存**（同机交替运行，旧 `237da35` vs 新，n=3）：单张 100MP 峰值 RSS 887 → 597 MB，耗时 0.67 → 0.65 s；输出像素逐字节相同。手段：全分辨率照片直接解码进画布的照片窗口（turbojpeg pitch 解码），去掉独立照片缓冲与拷贝；编码完成、生成缩略图后立即释放画布。11 张批量（6 workers，n=2）峰值 4546–4608 → 4099–4123 MB，墙钟时间持平。
+
+**仍未修**：App 打开文件夹时在 UI 线程同步读取每张照片的头部（数百张时会停顿）；单张导出的 JPEG 编码是单线程（约 0.34 s / 100MP；可以用 DRI + 分条并行编码再拼接 RST 段，但批量吞吐不变，没有做）。
+
+---
+
 ## 后续修复状态（commit be9824e 之后的工作区改动）
 
 以下修复已落地，并经过重建与测试验证（`cargo test -p platen-core --tests` 16 passed；release 版 `scripts/smoke_test.sh` 6/6 PASS；真实照片 verify --pixels 与 exiftool 对照见 README）：
@@ -27,11 +63,7 @@
 - **P2-11 空字体库 panic**：`shape_text` 在 `faces.is_empty()` 时返回空结果。
 - **P2-12 Cargo.toml 注释**：已补全三个 vendor crate 与 DropGuard 说明。
 
-仍未修（保留为已知限制，见 README）：
-
-- P2-6 App 文件夹扫描与缩略图无界并发（首版设计取舍）。
-- P2-10 输出非原子写入（同名直接覆盖，沿用原设计）。
-- `verify` 不校验底纸颜色（仅几何、ICC、EXIF、额外元数据段与照片像素），同版式不同底纸会通过 verify。
+当时仍未修的三项，第二轮已处理：P2-10 原子写入（R8）、`verify` 底纸颜色（R14）、P2-6 缩略图并发（R20；文件夹头部扫描仍在 UI 线程）。
 
 ---
 

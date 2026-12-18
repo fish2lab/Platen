@@ -2,7 +2,7 @@
 
 > 中画幅后背的「压片板」—— macOS 原生摄影装裱与 EXIF 边框工具。
 
-Platen 把一张 JPEG 放进克制的底纸里：底纸、细线、题注与拍摄参数由同一套版式引擎在预览与全分辨率导出中一致生成。导出保留源 ICC 字节与 EXIF 拍摄元数据（含 Fujifilm MakerNote），并原样回写 XMP / IPTC / FlashPix / 原 COM 段。纯 Rust + GPUI（`gpui-kit 1.0.0`，Metal），无 WebView。
+Platen 把一张 JPEG 放进克制的底纸里：底纸、细线、题注与拍摄参数由同一套版式引擎在预览与全分辨率导出中一致生成。导出保留源 ICC 字节与 EXIF 拍摄元数据（含 Fujifilm MakerNote），原样回写 XMP / IPTC / FlashPix / 原 COM 段，并按新画布重新生成 EXIF 内嵌缩略图；与原码流绑定、复制即出错的段（Adobe APP14、MPF 索引）按策略丢弃并在报告中列出。纯 Rust + GPUI（`gpui-kit 1.0.0`，Metal），无 WebView。
 
 第一阶段围绕 Fujifilm GFX 100S + GF 45mm（Capture One 导出）打磨，画幅规则与 ICC 处理面向任意中画幅 / 高像素 JPEG。
 
@@ -21,11 +21,14 @@ Platen 把一张 JPEG 放进克制的底纸里：底纸、细线、题注与拍�
 
 - **装裱系统**：3 种底纸（档案纸白 `paper` / 棉浆暖白 `rag` / 暗房炭黑 `darkroom`）× 3 种版式（`colophon` 画册 / `folio` 对开 / `museum` 博物馆），细线与题注可独立开关；按画幅自动切换边距与比例规则（覆盖 4:3、5:4、2:1、65:24，含横幅 / 竖幅 / 全景 / 方形规则）。
 - **预览与导出解耦**：UI 预览用 DCT 缩放解码到 2400 px base，再以导出同一 `build_layout` 引擎合成 2000 px sRGB 预览（换底纸 / 版式命中缓存时只重合成，约 15 ms）；导出才做全分辨率解码、源 ICC 空间合成、4:4:4 JPEG q96。
-- **原样透传**：ICC 字节逐字节一致（sRGB / Adobe RGB / Display P3 实测），源无 ICC 时不伪造；EXIF 原地补丁更新画布尺寸、Software 与 Orientation，Fujifilm MakerNote 与其余字段原样保留；XMP、IPTC/Photoshop APP13、FlashPix/MPF APP2 与源 COM 按原顺序原样写回。
+- **色彩**：RGB ICC 字节逐字节透传（sRGB / Adobe RGB / Display P3 实测），底纸色经 lcms2 转进源空间；sRGB 判定是比色法（探针色经 profile→sRGB 往返 ±1），不靠名字，「Linear sRGB」之类不会被误判。灰度 ICC 源图经源 profile 转为 sRGB 并嵌入 sRGB（灰度 profile 无法描述暖色底纸）；源无 ICC 时不伪造。CMYK / YCCK、12 位与无损 JPEG 明确拒绝并给出原因。
+- **元数据**：EXIF 原地补丁更新画布尺寸、Software 与 Orientation，Fujifilm MakerNote 与其余字段原样保留；IFD1 缩略图按装裱后的画布重新生成（缩略图位于 TIFF 末尾时 APP1 随之伸缩，否则原槽写入，放不下则解除链接，绝不留下未装裱的旧缩略图）。XMP、IPTC/Photoshop APP13、FlashPix APP2 与源 COM 按原顺序原样写回；Adobe APP14（颜色变换标志，ImageIO 会据此解释新码流）与 MPF（指向旧文件的偏移）丢弃并记入 `dropped_segments`；重复装裱不会叠加 Platen 自己的 COM。
+- **安全写出**：同目录临时文件 + rename 原子写入，中断不会留下截断的 JPEG；拒绝覆盖源文件（按 dev/inode 判定，含硬链接与大小写变体）；批量命名按 APFS 大小写不敏感去重（`-2`、`-3`…）。
+- **极端画幅**：参考宽度按 3:1 封顶计算边距，38:1 全景的底纸不再随长边膨胀（58614×2624、514 MB，0.39 s；改前 3.4 GB 后失败）；超过 JPEG 65500 px 上限的画布在解码前即报错。
 - **矢量文字**：rustybuzz shaping + swash 轮廓栅格化，按目标像素尺寸直接绘制；元数据小字使用小字距大写标签。
-- **并行批量导出**：rayon 有界线程池（CLI 与 App 默认 2–6 workers），控制 100MP 导出的内存上限；App 内实时进度条与峰值内存报告。
+- **并行批量导出**：rayon 有界线程池（CLI 与 App 默认 2–6 workers），100MP 单张峰值约 0.6 GB（全分辨率照片直接解码进画布窗口，无独立照片缓冲）；App 内实时进度条与峰值内存报告。
 - **原生界面**：`gpui-kit 1.0.0`（GPUI + Metal），暖深色外壳、衬线标题、透明标题栏、键盘流操作、Tab 专注模式；不依赖 WebView。
-- **CLI 验证杠杆**：`inspect` / `preview` / `render` / `batch` / `verify` / `bench`，可逐项校验 ICC 字节、EXIF、额外元数据段、尺寸与照片区域 PSNR。
+- **CLI 验证杠杆**：`inspect` / `preview` / `render` / `batch` / `verify` / `bench`，可逐项校验 ICC 字节、EXIF、额外元数据段、尺寸、底纸颜色与照片区域 PSNR。
 
 ## 构建与运行
 
@@ -35,8 +38,8 @@ Platen 把一张 JPEG 放进克制的底纸里：底纸、细线、题注与拍�
 # 构建 release
 cargo build --release -p platen-cli -p platen-app
 
-# 启动桌面应用（默认读取 ./test 或当前目录，导出到 ./exports）
-./target/release/platen-app --folder test --out exports
+# 启动桌面应用（默认导出到 <照片文件夹>/Platen Exports）
+./target/release/platen-app --folder test
 
 # CLI
 ./target/release/platen --help
@@ -59,9 +62,13 @@ platen-app [--folder|-f <dir>] [--out|-o <dir>] [<dir>]
 | `Tab` / `Esc` | 进入 / 退出专注预览（隐藏底片条与检查器） |
 | `⌘E` / `⇧⌘E` | 导出当前 / 批量导出全部 |
 | `⌘O` | 选择照片文件夹 |
-| `⌘Q` | 退出 |
+| `⌘Q` | 退出（关闭窗口同样退出） |
 
 胶片条缩略图、点击选择、底纸 / 版式 / 细节检查器、拍摄信息（机身、镜头、曝光、胶片模拟、ICC、方向修正后的尺寸）、导出状态机（Idle → Running → Finished）均在 `crates/platen-app/src/app.rs` 中实现；胶片的版号由文件夹自然排序中的序号决定（`idx + 1`）。
+
+- 导出目录：`--out` 指定时固定；否则跟随当前文件夹，写到 `<文件夹>/Platen Exports`（`⌘O` 切换文件夹后随之变化）。
+- 默认文件夹：`--folder` / 位置参数 → 当前目录下的 `test/` → 从 Finder 启动（cwd 为 `/`）时用 `~/Pictures` → 当前目录。
+- 预览按序号丢弃过期结果：快速连按 `←/→` 时只有最后一次选择的预览会落地；缩略图由 4 个 worker 共享队列生成，不再每张一个任务。
 
 ### CLI 示例
 
@@ -85,7 +92,7 @@ platen-app [--folder|-f <dir>] [--out|-o <dir>] [<dir>]
 ./target/release/platen bench test --jobs 6 --out-dir /tmp/platen_bench --json
 ```
 
-说明：`batch` 没有 `--plate` 参数，统一按 plate 1 生成文件名 `<stem>__<surface>__<style>[-plain].jpg`；`render` / `preview` / `verify` 用 `--plate N` 控制题注版号。`--quality` 限制 1..=100，`preview --width` 限制 2..=32768。
+说明：`batch` 按自然文件顺序编版号（与 App 胶片条一致），`--plate N` 指定第一张的版号；manifest 的每条输出记录了实际 `plate`，`verify` 批量输出时以它为准。文件名为 `<stem>__<surface>__<style>[-plain].jpg`，大小写不敏感冲突时追加 `-2`、`-3`…。`--quality` 限制 1..=100，`preview --width` 限制 2..=32768，`--jobs` 限制 1..=64。
 
 ### 打包
 
@@ -93,34 +100,33 @@ platen-app [--folder|-f <dir>] [--out|-o <dir>] [<dir>]
 ./scripts/make_icon.sh            # 生成 assets/AppIcon-1024.png 与 assets/AppIcon.icns
 ./scripts/bundle.sh               # 构建 dist/Platen.app 并做 ad-hoc 签名（SKIP_BUILD=1 可复用现有 release 二进制）
 ./scripts/smoke_test.sh           # 端到端 CLI 冒烟（默认 debug 二进制，可 PLATEN_BIN=./target/release/platen）
+./scripts/check.sh                # clippy -D warnings + 全部测试 + release 冒烟
 ```
 
 `dist/Platen.app` 包含 `Contents/MacOS/Platen`、`Contents/Resources/AppIcon.icns`、`Info.plist`（Bundle ID `studio.platen.app`，最低 macOS 13.0）与 ad-hoc 签名（`codesign --verify --deep --strict` 通过）。
 
 ## 实测性能（真实数据）
 
-测试环境：Apple M5 Pro（18 核），24 GB 内存，macOS 27.2.1，`rustc 1.99.1`，release profile（`lto = "thin"`、`codegen-units = 1`、`strip`）。样本为 `test/` 下 11 张真实 JPEG（含 100MP GFX 100S 照片、Adobe RGB / 无 ICC 样本），输出到 `/tmp` 以避免污染仓库。数字为单次运行的实测值。
+测试环境：Apple M5 Pro（18 核），24 GB 内存，macOS 27.2，`rustc 1.99.1`，release profile（`lto = "thin"`、`codegen-units = 1`、`strip`）。样本为 `test/` 下 11 张真实 JPEG（含 100MP GFX 100S 照片、Adobe RGB / 无 ICC 样本），输出到 `/tmp`。标注 n 的为重复次数；未标注的是单次运行。
 
 ### 单张 100MP 导出
 
-`_FSH0158.jpg`（11648×8736，sRGB，q96，paper / colophon，plate 2）→ 输出 13608×11262（153.3 MP，36.39 MB）：
+`_FSH0158.jpg`（11648×8736，sRGB，q96，paper / colophon，plate 2）→ 输出 13608×11262（153.3 MP，24.2 MB），n=3：
 
-| 阶段 | decode | compose | encode | assemble | write | 总计 | 峰值 RSS |
+| 阶段 | decode（直接进画布） | compose | encode | assemble | write | 总计 | 峰值 RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 耗时 (ms) | 274–301 | 29–36 | 363–382 | 1–2 | 3 | **675–722** | **1110–1204 MB** |
+| 耗时 (ms) | 278–280 | 14–17 | 340–344 | 2 | 3 | **640–650** | **597 MB** |
 
-（单张导出与批处理 worker 数无关；App 内「导出当前」在 debug driver 构建下同样走 `render_file`。）
+与重构前（`237da35`）同机交替运行 n=3：峰值 RSS 887 → 597 MB（−33%），耗时 0.67 → 0.65 s（持平）；Adobe RGB 的 `_FSH0077` 852 → 571 MB，sRGB 的 `A.jpg` 852 → 582 MB。输出像素与重构前逐字节相同（只有 EXIF 缩略图换成装裱后的版本）。
 
-### 批量导出 11 张（总输出 276.5 MB）
+### 批量导出 11 张（总输出 276.6 MB）
 
-| workers | 1 | 2 | 4 | 6 | 8 | 默认（`auto` = 6） |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| wall time (s) | 5.87 | 3.11 | 1.89 | 1.77 | 1.58 | **1.64** |
-| 每张有效耗时 (s) | 0.534 | 0.282 | 0.172 | 0.161 | 0.144 | **0.149** |
-| 峰值 RSS (MB) | 1253 | 2155 | 3813 | 4865 | 5540 | **4911** |
-| 相对 1 worker 加速 | 1.0× | 1.89× | 3.11× | 3.32× | 3.72× | **3.58×** |
+| workers | 1 | 2 | 4 | 6（默认） | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| wall time (s) | 5.93 | 3.16 | 1.76–2.44（n=4） | **1.50–2.17**（n=7） | 2.19 |
+| 峰值 RSS (MB) | 1199 | 1959 | 2471–3629 | **3442–4608** | 4664 |
 
-默认 6 workers 在约 1.7 秒内完成 11 张（含多张 100MP 级原图），峰值内存约 4.9 GB；8 workers 再快约 0.2 s 但多占约 0.7 GB，因此 CLI 与 App 的默认上限都设为 6。
+6 workers 比 4 workers 快约 15–25%，多占约 1 GB；8 workers 不再变快。CLI 与 App 默认 `clamp(可用核数, 2, 6)`。重构前后交替 n=2：wall 持平（1.98–2.36 s vs 2.03–2.17 s），峰值 RSS 4546–4608 → 4099–4123 MB。峰值 RSS 取决于几张 100MP 同时处于编码阶段，跑次之间波动较大。
 
 ### 导入、缩略图与实时预览（100MP 最大样本）
 
@@ -130,21 +136,25 @@ platen-app [--folder|-f <dir>] [--out|-o <dir>] [<dir>]
 | 缩略图（11 张，256 px）：1 / 6 workers | 1682 ms / 432 ms |
 | 预览 base 解码（DCT 缩放 2400 px，sRGB） | 232–286 ms 平均（3 次） |
 | 预览合成（2000 px，3 底纸 × 3 版式） | 13.1–14.7 ms 平均 / 23–26 ms 最大 |
-| App 内「导出全部」11 张（**debug** driver 构建，6 workers） | 1.44 s，峰值 4702 MB（进度条与完成文案正常） |
+| App 内「导出全部」11 张（**debug** driver 构建，6 workers） | 1.86 s，批次峰值 4004 MB；整个 App 进程峰值 4.2 GB（`/usr/bin/time -l`） |
 
 ### 色彩与元数据实测
 
-- release 批量导出 11 张后逐张执行 `verify --pixels`：11/11 PASS，8 项检查全部通过，PSNR **45.92–50.23 dB**（阈值 36 dB）；`extra_metadata_segments` 确认每张保留 2 段（`DSCF0181` 为 4 段）。Adobe RGB 样本 `_FSH0077` / `A 2` 的 ICC（560 B）字节一致；`DSCF0181.JPG` 无 ICC 输入 → 输出无 ICC，且保留 PROVIA MakerNote。
-- Display P3 合成样本（3000 px 缩放后用 magick 写入 Display P3 ICC；paper / colophon）：ICC 536 B 字节一致，输出 3506×2902，PSNR 50.60 dB，debug 渲染 74.5 ms。
-- `exiftool -validate`：输出的来源 warning 与源文件逐条一致（如 `_FSH0158` 两侧均 7 Warnings）；`DSCF0181` 两侧均为 OK。
-- 输出保留 IPTC（By-line / CopyrightNotice / DateCreated…）、XMP、FlashPix 640×480 预览与源 COM；`Software = Platen 1.0`、`Orientation = Horizontal (normal)`、JFIF 300×300 dpi、YCbCr 4:4:4。
-- 旋转源图（Orientation 5–8）：导出按显示方向旋转像素并归一化 Orientation，画布尺寸按显示方向计算，`verify --pixels` 通过（`crates/platen-core/tests/regressions.rs` 覆盖）。
+- release 批量导出 11 张后逐张执行 `verify --pixels`（版号取自 manifest）：11/11 PASS，PSNR **45.92–50.23 dB**（阈值 36 dB），底纸颜色采样在 ±4 内；`extra_metadata_segments` 确认每张原样保留 2 段（`DSCF0181` 为 4 段）。Adobe RGB 样本 `_FSH0077` / `A 2` 的 ICC（560 B）字节一致；`DSCF0181.JPG` 无 ICC 输入 → 输出无 ICC，且保留 PROVIA MakerNote。
+- Display P3 合成样本（`_FSH0158` 缩到 3000 px 后用 magick 嵌入系统 `Display P3.icc`；paper / colophon）：ICC 536 B 字节一致，输出 3506×2902，PSNR 50.78 dB，底纸采样 (247,246,241)。
+- EXIF 缩略图：11/11 为 `replaced`；ImageIO `CreateThumbnailFromImageIfAbsent` 返回的缩略图比例与画布一致（`_FSH0158` 160×132，65:24 全景 `_FSH0261` 160×87——该图源缩略图只有 1080 B，APP1 随之增长）。
+- `exiftool -validate`：输出的 warning 与源文件逐条一致（`_FSH0158`、`_FSH0261` 两侧均 7 Warnings）；`DSCF0181` 两侧均为 OK。
+- 合成样本：Adobe APP14 RGB 源图导出后 ImageIO 解码颜色正确（APP14 被丢弃，否则 ImageIO 会按 APP14 解释 YCbCr 码流）；带 MPF 的源图输出无 MPF；灰度 ICC 源图输出嵌入 sRGB 并通过 `verify --pixels`；CMYK 源图报 `CMYK JPEGs are not supported`。
+- 旋转源图（Orientation 2–8）：导出按显示方向旋转像素并归一化 Orientation，画布尺寸按显示方向计算，`verify --pixels` 通过；8 种方向的步长映射与参考实现逐像素比对（`acceptance.rs`）。
 
 ## 测试与校验
 
 ```bash
-# 16 个集成测试：9 个核心单元测试 + 2 个真实照片测试 + 5 个回归测试（约 3 s）
+# 29 个集成测试：9 核心单元 + 2 真实照片 + 5 回归 + 13 验收（约 3 s）
 cargo test -p platen-core --tests
+
+# 全量门禁：clippy -D warnings + 全部测试 + release 冒烟
+./scripts/check.sh
 
 # 端到端 CLI 冒烟：inspect / preview / render / batch / verify --pixels / JPEG 结构
 PLATEN_BIN=./target/release/platen ./scripts/smoke_test.sh
@@ -153,7 +163,8 @@ PLATEN_BIN=./target/release/platen ./scripts/smoke_test.sh
 - `crates/platen-core/tests/core_units.rs`：JPEG 容器解析/组包往返与畸形输入、EXIF 原地补丁不变量、格式化辅助、版式不变量（4 画幅 × 3 底纸 × 3 版式 × 细线/题注开关）、批处理命名去重、verify 正负向检测、预览管线。
 - `crates/platen-core/tests/real_photos.rs`：真实 `test/` 照片头部校验与全分辨率渲染 + `verify --pixels`（`test/` 不存在时自动跳过）。
 - `crates/platen-core/tests/regressions.rs`：畸形 ICC 标签不 panic、旋转源图导出/校验、无尺寸标签 EXIF、XMP/IPTC/FlashPix/COM 原样保留、批处理连续编号。
-- `scripts/smoke_test.sh`：6 个步骤（release 版实测约 7.2 s，debug 版约 21 s），输出逐步 PASS/FAIL 与耗时表。
+- `crates/platen-core/tests/acceptance.rs`：本轮验收发现的 13 类缺陷各一个回归测试（APP14/MPF 丢弃、COM 不叠加、灰度 ICC→sRGB、CMYK 拒绝、比色法 sRGB 判定、拒绝覆盖源文件、原子写入无残留、极端全景、细线间距与分辨率无关、EXIF 缩略图两种槽位、1 MiB 头部恰好切在段边界、8 种方向步长、样式标签不与题注快捷键冲突）；关键修复用变异测试确认（把实现改回旧行为，15 个变异全部被测试抓住）。
+- `scripts/smoke_test.sh`：6 个步骤（release 版约 8 s），输出逐步 PASS/FAIL 与耗时表。
 - App 交互通过 `gpui-kit` driver 模式（`--features driver`，`GPUI_KIT_DRIVER=stdin`）实测：点击缩略图、`1/2/3`、`B`、`H/C`、`Tab/Esc`、`←/→` 首尾环绕、胶片条滚动、窗口 resize（1180×760 / 1600×1000）、导出当前与导出全部（进度与完成文案）。
 - 独立代码审查与 QA 记录见 [docs/CODE_REVIEW.md](docs/CODE_REVIEW.md)（含基线问题清单与修复状态）；人工验收清单见 [docs/QA_CHECKLIST.md](docs/QA_CHECKLIST.md)。
 
@@ -162,12 +173,12 @@ PLATEN_BIN=./target/release/platen ./scripts/smoke_test.sh
 ```text
 crates/
   platen-core/    图像/EXIF/ICC/版式/字体/渲染/预览/批量/校验引擎
-    tests/        core_units.rs · real_photos.rs · regressions.rs
+    tests/        core_units.rs · real_photos.rs · regressions.rs · acceptance.rs
   platen-cli/     platen 二进制：inspect / preview / render / batch / verify / bench
   platen-app/     platen-app 二进制：GPUI 桌面应用（app.rs / theme.rs / main.rs）
 vendor/           gpui 0.3.0 最小兼容补丁（gpui / gpui-macros / gpui-pre-macros）
 assets/           图标 SVG、1024 PNG 与 AppIcon.icns
-scripts/          bundle.sh · make_icon.sh · smoke_test.sh
+scripts/          bundle.sh · make_icon.sh · smoke_test.sh · check.sh
 docs/             ARCHITECTURE.md · QA_CHECKLIST.md · CODE_REVIEW.md · screenshots/
 test/             本地私有测试照片（已 gitignore）
 ```
@@ -176,12 +187,10 @@ test/             本地私有测试照片（已 gitignore）
 
 ## 已知限制
 
-- 输入仅支持 JPEG（`jpg/jpeg/jpe`）；不读取 HEIC / PNG / TIFF，也不支持 RAW 直接解码（先用 Capture One 导出 JPEG）。
-- 无持久化项目文件：每次启动按命令行或默认目录重新扫描；通过 Finder 启动 .app 时默认目录为进程当前目录，推荐命令行传 `--folder` / `--out`。
-- CLI `batch` 固定 plate 1（文件名不带版号）；版号只在单张 `render` / `preview` / `verify` 与 App 内生效。
-- `verify` 校验几何、ICC 字节、EXIF、额外元数据段与照片区域像素，不校验底纸颜色：同版式换底纸仍会 PASS。
-- App 在 UI 线程同步扫描文件夹并为每张照片启动一个缩略图后台任务，超大文件夹（数百张 100MP）首次打开会变慢；切换文件夹时旧导出会在后台收尾（新导出会等待其结束并提示）。
-- 输出直接写入目标路径（同名覆盖，非原子临时文件替换）。
+- 输入仅支持 8 位 RGB / 灰度 JPEG（`jpg/jpeg/jpe`）；CMYK、12 位、无损 JPEG 明确拒绝；不读取 HEIC / PNG / TIFF，也不支持 RAW 直接解码（先用 Capture One 导出 JPEG）。
+- 无持久化项目文件：每次启动按命令行或默认目录重新扫描。
+- App 在 UI 线程同步读取文件夹内每张照片的头部（最多 1 MiB），数百张照片时打开文件夹会有可感知的停顿。
+- 单张导出的 JPEG 编码是单线程的（约 0.34 s / 100MP，占单张耗时一半）；批量靠多 worker 并行，不受影响。
 - 仅 ad-hoc 签名，未做 Apple Developer ID 签名与公证。
 - 为兼容 Rust 1.99 保留了 `vendor/` 下三个 GPUI crate 的补丁。
 - 测试照片 `test/` 与导出 `exports/` 不纳入版本库（见 `.gitignore`）。

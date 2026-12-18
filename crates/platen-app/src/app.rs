@@ -1877,18 +1877,19 @@ fn ui_date(raw: &str) -> Option<String> {
     ))
 }
 
+/// `~/…` under the home folder, absolute otherwise. Not cwd-relative: a
+/// Finder launch has cwd `/`, which turned paths into `Users/name/…`.
 fn display_path(path: &Path) -> String {
-    if let Ok(cwd) = std::env::current_dir()
-        && let Ok(rel) = path.strip_prefix(&cwd) {
-            let s = rel.display().to_string();
-            return if s.is_empty() { ".".into() } else { format!("{s}/") };
-        }
-    let s = path.display().to_string();
-    if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok())
-        && let Some(rest) = s.strip_prefix(&home) {
-            return format!("~{rest}");
-        }
-    s
+    display_path_in(path, std::env::var_os("HOME").as_deref().map(Path::new))
+}
+
+fn display_path_in(path: &Path, home: Option<&Path>) -> String {
+    // Component-wise, so HOME=/Users/a does not swallow /Users/ab.
+    match home.and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 fn render_image_from_rgb(img: &RgbImage) -> Option<Arc<RenderImage>> {
@@ -1898,4 +1899,20 @@ fn render_image_from_rgb(img: &RgbImage) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(smallvec::SmallVec::from_buf([
         frame,
     ]))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_path_in;
+    use std::path::Path;
+
+    #[test]
+    fn display_path_is_home_relative_or_absolute() {
+        let home = Some(Path::new("/Users/a"));
+        assert_eq!(display_path_in(Path::new("/Users/a/Pictures/Platen Exports"), home), "~/Pictures/Platen Exports");
+        assert_eq!(display_path_in(Path::new("/Users/a"), home), "~");
+        assert_eq!(display_path_in(Path::new("/Users/ab/x"), home), "/Users/ab/x");
+        assert_eq!(display_path_in(Path::new("/tmp/out"), home), "/tmp/out");
+        assert_eq!(display_path_in(Path::new("/tmp/out"), None), "/tmp/out");
+    }
 }

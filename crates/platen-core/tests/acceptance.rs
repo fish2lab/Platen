@@ -193,10 +193,19 @@ fn export_refuses_to_overwrite_its_source() {
     let tmp = TempDir::new("platen-accept-self");
     let input = tmp.path.join("self.jpg");
     let original = write_jpeg(&input, &gradient(40, 30), None, None, &[]);
-    let alias = tmp.path.join(".").join("self.jpg");
-    let err = render_file(&input, &alias, &FrameOptions::default(), 90).unwrap_err().to_string();
-    assert!(err.contains("refusing to overwrite"), "{err}");
-    assert_eq!(std::fs::read(&input).unwrap(), original);
+    let hard_link = tmp.path.join("linked.jpg");
+    std::fs::hard_link(&input, &hard_link).unwrap();
+    let mut aliases = vec![tmp.path.join(".").join("self.jpg"), hard_link];
+    // Case variant: only an alias on a case-insensitive volume (APFS default).
+    let upper = tmp.path.join("SELF.jpg");
+    if upper.exists() {
+        aliases.push(upper);
+    }
+    for alias in aliases {
+        let err = render_file(&input, &alias, &FrameOptions::default(), 90).unwrap_err().to_string();
+        assert!(err.contains("refusing to overwrite"), "{}: {err}", alias.display());
+        assert_eq!(std::fs::read(&input).unwrap(), original);
+    }
 }
 
 /// Writes go through a temp file + rename: no partial file under the final

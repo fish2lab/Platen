@@ -8,7 +8,6 @@ use gpui_kit::base::box_shadow;
 use gpui_kit::*;
 use image::{Frame as ImageFrame, RgbaImage};
 use platen_core::exif_meta::format_number;
-use platen_core::render::default_output_path;
 use platen_core::{
     build_layout, display_image_from_bytes, list_photos, plan_jobs, render_file, render_preview,
     render_thumbnail, run_batch, BatchProgress, FrameOptions, FrameStyle, MatSurface,
@@ -458,6 +457,11 @@ impl PlatenApp {
         }
     }
 
+    /// One export spec per filmstrip photo, plate = position (input order of `plan_jobs`).
+    fn export_specs(&self) -> Vec<(PathBuf, FrameOptions)> {
+        self.photos.iter().enumerate().map(|(idx, entry)| (entry.path.clone(), self.frame_options(idx))).collect()
+    }
+
     fn start_export_current(&mut self, cx: &mut Context<Self>) {
         if self.export_inflight.load(Ordering::SeqCst) {
             if !matches!(self.export_state, ExportState::Running { .. }) {
@@ -470,11 +474,14 @@ impl PlatenApp {
             return;
         }
         let idx = self.selected;
-        let input = self.photos[idx].path.clone();
         let file_label = self.photos[idx].file_name.clone();
-        let opts = self.frame_options(idx);
         let out_dir = self.export_dir();
-        let out_path = default_output_path(&out_dir, &input, &opts);
+        // Name it exactly as "导出全部" would, so `A.jpg` + `A.jpeg` exported
+        // one by one get distinct files instead of overwriting each other.
+        let Some(job) = plan_jobs(&self.export_specs(), &out_dir).into_iter().nth(idx) else {
+            return;
+        };
+        let (input, out_path, opts) = (job.input, job.output, job.options);
         self.export_seq += 1;
         let seq = self.export_seq;
         self.export_state = ExportState::Running {
@@ -546,13 +553,7 @@ impl PlatenApp {
         let out_dir = self.export_dir();
         // Same collision rules as the CLI: `A.jpg` + `A.jpeg` would otherwise
         // map to one output file and two workers would write it concurrently.
-        let specs: Vec<(PathBuf, FrameOptions)> = self
-            .photos
-            .iter()
-            .enumerate()
-            .map(|(idx, entry)| (entry.path.clone(), self.frame_options(idx)))
-            .collect();
-        let jobs = plan_jobs(&specs, &out_dir);
+        let jobs = plan_jobs(&self.export_specs(), &out_dir);
         let total = jobs.len();
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())

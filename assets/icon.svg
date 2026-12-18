@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Warm dark rounded square -->
+  <rect x="64" y="64" width="896" height="896" rx="204" ry="204" fill="#121211"/>
+  <!-- Inset cream sheet -->
+  <rect x="212" y="176" width="600" height="672" rx="10" ry="10" fill="#F8F6F1"/>
+  <!-- One thin sand hairline keyline, bottom-weighted like a mat -->
+  <rect x="260" y="224" width="504" height="468" fill="none" stroke="#D8C5A3" stroke-width="4"/>
+</svg>

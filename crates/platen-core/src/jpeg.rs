@@ -18,6 +18,10 @@ pub struct JpegInfo {
     pub icc: Option<Vec<u8>>,
     pub jfif_density: Option<(u16, u16, u16)>,
     pub icc_chunks: usize,
+    /// Other APPn / COM segments preserved verbatim: XMP APP1, IPTC/Photoshop
+    /// APP13, FlashPix/MPF APP2, other APP3..APP15 and source comments. JFIF
+    /// APP0, Exif APP1 and ICC APP2 are excluded because Platen rebuilds them.
+    pub extra_segments: Vec<(u8, Vec<u8>)>,
 }
 
 fn u16_be(data: &[u8], at: usize) -> Option<u16> {
@@ -72,8 +76,12 @@ pub fn parse(data: &[u8]) -> Result<JpegInfo> {
                 }
             }
             0xE1 => {
-                if payload.starts_with(EXIF_PREFIX) && info.exif_app1.is_none() {
-                    info.exif_app1 = Some(payload.to_vec());
+                if payload.starts_with(EXIF_PREFIX) {
+                    if info.exif_app1.is_none() {
+                        info.exif_app1 = Some(payload.to_vec());
+                    }
+                } else {
+                    info.extra_segments.push((marker, payload.to_vec()));
                 }
             }
             0xE2 => {
@@ -81,7 +89,12 @@ pub fn parse(data: &[u8]) -> Result<JpegInfo> {
                     let seq = payload[12];
                     let total = payload[13];
                     icc_parts.push((seq, total, payload[14..].to_vec()));
+                } else {
+                    info.extra_segments.push((marker, payload.to_vec()));
                 }
+            }
+            0xE3..=0xEF | 0xFE => {
+                info.extra_segments.push((marker, payload.to_vec()));
             }
             m if is_sof(m) => {
                 if payload.len() >= 6 {
@@ -179,8 +192,23 @@ pub fn assemble(
     dpi: u16,
     comment: &str,
 ) -> Result<Vec<u8>> {
+    assemble_with_extras(encoded, exif_app1, icc, &[], dpi, comment)
+}
+
+/// Like [`assemble`], additionally re-emitting preserved APPn / COM segments
+/// (XMP APP1, IPTC APP13, FlashPix APP2, source comments, …) verbatim in their
+/// original order, before Platen's own comment segment.
+pub fn assemble_with_extras(
+    encoded: &[u8],
+    exif_app1: Option<&[u8]>,
+    icc: Option<&[u8]>,
+    extras: &[(u8, Vec<u8>)],
+    dpi: u16,
+    comment: &str,
+) -> Result<Vec<u8>> {
     let body = scan_body(encoded)?;
-    let mut out = Vec::with_capacity(encoded.len() + 4096 + icc.map_or(0, |i| i.len()));
+    let extras_bytes: usize = extras.iter().map(|(_, p)| p.len() + 4).sum();
+    let mut out = Vec::with_capacity(encoded.len() + 4096 + extras_bytes + icc.map_or(0, |i| i.len()));
     out.extend_from_slice(&[0xFF, 0xD8]);
     push_segment(&mut out, 0xE0, &jfif_payload(dpi));
     if let Some(exif) = exif_app1 {
@@ -203,6 +231,11 @@ pub fn assemble(
             payload.push(total as u8);
             payload.extend_from_slice(chunk);
             push_segment(&mut out, 0xE2, &payload);
+        }
+    }
+    for (marker, payload) in extras {
+        if matches!(marker, 0xE0..=0xEF | 0xFE) && payload.len() <= 65_533 {
+            push_segment(&mut out, *marker, payload);
         }
     }
     if !comment.is_empty() {

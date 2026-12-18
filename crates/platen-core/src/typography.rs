@@ -126,6 +126,9 @@ struct ShapedText {
 }
 
 fn shape_text(text: &str, faces: &[FaceData], size: f32, tracking_em: f32) -> ShapedText {
+    if faces.is_empty() || text.is_empty() {
+        return ShapedText { glyphs: Vec::new(), width: 0.0, size };
+    }
     let mut glyphs: Vec<PositionedGlyph> = Vec::new();
     let mut pen_x = 0.0f32;
     let tracking = tracking_em * size;

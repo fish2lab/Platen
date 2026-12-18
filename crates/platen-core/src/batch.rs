@@ -50,35 +50,39 @@ pub struct BatchSummary {
 /// deterministically (two input files with the same stem).
 pub fn plan_jobs(inputs: &[PathBuf], out_dir: &Path, variants: &[FrameOptions], out_names: Option<&[String]>) -> Vec<BatchJob> {
     let mut jobs = Vec::new();
-    let mut used: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (i, input) in inputs.iter().enumerate() {
         for opts in variants {
-            let mut name = out_names.map(|n| n[i].clone()).unwrap_or_else(|| crate::render::output_file_name(input, opts));
-            if variants.len() > 1 && out_names.is_none() {
-                let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
-                name = format!(
+            let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+            let base = match out_names.and_then(|n| n.get(i)) {
+                Some(custom) => custom.clone(),
+                None if variants.len() > 1 => format!(
                     "{stem}__{}__{}{}.jpg",
                     opts.surface.slug(),
                     opts.style.slug(),
                     if opts.hairline { "" } else { "-plain" }
-                );
-            }
-            // Disambiguate identical names (including across variants sharing the same slugs).
-            let count = used.entry(name.clone()).or_insert(0);
-            *count += 1;
-            if *count > 1 && variants.len() == 1 {
-                let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("photo").to_string();
-                name = format!("{stem}-{}.jpg", *count);
-            } else if *count > 1 {
-                let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
-                name = format!("{stem}__{}__{}{}.jpg", opts.surface.slug(), opts.style.slug(), if opts.hairline { "" } else { "-plain" });
-                let c2 = used.entry(name.clone()).or_insert(0);
-                *c2 += 1;
-                if *c2 > 1 {
-                    let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("photo").to_string();
-                    name = format!("{stem}-{}.jpg", *c2);
+                ),
+                None => crate::render::output_file_name(input, opts),
+            };
+            // Disambiguate any collision (same stem, duplicate variants, custom
+            // out_names) with the lowest free -2, -3, … suffix, and register the
+            // final name so later jobs can never pick it again.
+            let mut name = base.clone();
+            if used.contains(&name) {
+                let path = Path::new(&base);
+                let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
+                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("jpg");
+                let mut n = 2usize;
+                loop {
+                    let candidate = format!("{file_stem}-{n}.{ext}");
+                    if !used.contains(&candidate) {
+                        name = candidate;
+                        break;
+                    }
+                    n += 1;
                 }
             }
+            used.insert(name.clone());
             jobs.push(BatchJob { input: input.clone(), output: out_dir.join(name), options: opts.clone().sanitized() });
         }
     }

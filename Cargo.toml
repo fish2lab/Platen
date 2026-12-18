@@ -35,9 +35,13 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Local compatibility patches for gpui 0.3.0's proc-macro crates: they call
-# `str::trim_prefix`, which the Rust 1.99 toolchain here gates as unstable.
-# The only change is `strip_prefix(' ').unwrap_or(line)`, with identical behavior.
+# Local compatibility patches for gpui 0.3.0 on Rust 1.99, which gates several
+# APIs the upstream crates use as unstable:
+#   - gpui-macros / gpui-pre-macros: `str::trim_prefix(line, ' ')`
+#     -> `line.strip_prefix(' ').unwrap_or(&line)` (behaviour-identical).
+#   - gpui: `std::mem::DropGuard` (unstable) replaced in src/app.rs by a local
+#     minimal `DropGuard<T, F>` that runs its callback once on drop.
+# Remove this section and vendor/ once the toolchain stabilises those APIs.
 [patch.crates-io]
 gpui-macros = { path = "vendor/gpui-macros" }
 gpui-pre-macros = { path = "vendor/gpui-pre-macros" }

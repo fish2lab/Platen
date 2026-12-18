@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -89,6 +90,9 @@ pub struct PlatenApp {
     base_cache: VecDeque<(PathBuf, Arc<RgbImage>)>,
     export_state: ExportState,
     export_seq: u64,
+    /// True while any export worker (including one from a previous folder) is
+    /// still running; prevents overlapping batches from doubling peak memory.
+    export_inflight: Arc<AtomicBool>,
     notice: Option<String>,
     folder_error: Option<String>,
 }
@@ -121,6 +125,7 @@ impl PlatenApp {
             base_cache: VecDeque::new(),
             export_state: ExportState::Idle,
             export_seq: 0,
+            export_inflight: Arc::new(AtomicBool::new(false)),
             notice: None,
             folder_error: None,
         };
@@ -259,6 +264,9 @@ impl PlatenApp {
             plate: (self.selected + 1) as u32,
         };
         if self.preview.as_ref().is_some_and(|p| p.key == key) {
+            // The displayed preview already matches: invalidate any in-flight
+            // request so a stale sheet cannot overwrite it when it resolves.
+            self.preview_seq += 1;
             self.preview_loading = false;
             return;
         }
@@ -419,6 +427,13 @@ impl PlatenApp {
     }
 
     fn start_export_current(&mut self, cx: &mut Context<Self>) {
+        if self.export_inflight.load(Ordering::SeqCst) {
+            if !matches!(self.export_state, ExportState::Running { .. }) {
+                self.notice = Some("上一个导出仍在收尾，请稍候…".into());
+                cx.notify();
+            }
+            return;
+        }
         if self.photos.is_empty() || matches!(self.export_state, ExportState::Running { .. }) {
             return;
         }
@@ -436,6 +451,8 @@ impl PlatenApp {
             label: file_label,
             started: Instant::now(),
         };
+        self.export_inflight.store(true, Ordering::SeqCst);
+        let inflight = self.export_inflight.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -447,6 +464,7 @@ impl PlatenApp {
                     Ok::<_, String>((report, out_path, t0.elapsed().as_millis() as u64))
                 })
                 .await;
+            inflight.store(false, Ordering::SeqCst);
             let _ = this.update(cx, |app, cx| {
                 if app.export_seq != seq {
                     return;
@@ -483,6 +501,13 @@ impl PlatenApp {
     }
 
     fn start_export_all(&mut self, cx: &mut Context<Self>) {
+        if self.export_inflight.load(Ordering::SeqCst) {
+            if !matches!(self.export_state, ExportState::Running { .. }) {
+                self.notice = Some("上一个导出仍在收尾，请稍候…".into());
+                cx.notify();
+            }
+            return;
+        }
         if self.photos.is_empty() || matches!(self.export_state, ExportState::Running { .. }) {
             return;
         }
@@ -514,6 +539,8 @@ impl PlatenApp {
             label: format!("共 {total} 张"),
             started: Instant::now(),
         };
+        self.export_inflight.store(true, Ordering::SeqCst);
+        let inflight = self.export_inflight.clone();
         cx.notify();
 
         let slot: Arc<Mutex<Option<BatchProgress>>> = Arc::new(Mutex::new(None));
@@ -531,6 +558,7 @@ impl PlatenApp {
 
         cx.spawn(async move |this, cx| {
             let result = batch.await;
+            inflight.store(false, Ordering::SeqCst);
             let _ = this.update(cx, |app, cx| {
                 if app.export_seq != seq {
                     return;
@@ -1293,11 +1321,12 @@ impl PlatenApp {
                 }
             });
             meta_rows.push(meta_row("色彩", icc));
+            let (mw, mh) = m.oriented_dimensions();
             meta_rows.push(meta_row(
                 "尺寸",
                 format!(
                     "{} × {}  ·  {:.1} MP",
-                    m.width, m.height, m.megapixels()
+                    mw, mh, m.megapixels()
                 ),
             ));
         } else {

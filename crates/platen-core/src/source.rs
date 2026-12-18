@@ -99,7 +99,7 @@ pub fn list_photos(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let (mut ai, mut bi) = (a.as_bytes(), b.as_bytes());
     while !ai.is_empty() && !bi.is_empty() {
         if ai[0].is_ascii_digit() && bi[0].is_ascii_digit() {

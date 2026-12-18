@@ -40,6 +40,7 @@ pub fn display_image_from_bytes(data: &[u8], icc: Option<&IccProfile>, orientati
 /// Compose an sRGB preview sheet. The same layout engine as the full export is
 /// used, scaled so the sheet is `sheet_width` pixels wide (never upscaled).
 pub fn render_preview(base_srgb: &RgbImage, meta: &PhotoMetadata, opts: &FrameOptions, sheet_width: u32) -> Result<RgbImage> {
+    let sheet_width = sheet_width.max(2);
     let full = build_layout(meta, opts);
     let scale = (sheet_width as f32 / full.canvas_w as f32).min(1.0);
     let plan = full.scaled(scale);

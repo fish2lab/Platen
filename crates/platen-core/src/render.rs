@@ -194,9 +194,12 @@ pub fn render_bytes(source: &PhotoSource, jpeg_bytes: &[u8], output: &Path, opts
     let oriented = apply_orientation(decoded, source.metadata.orientation);
     let decode_ms = t.elapsed().as_secs_f64() * 1000.0;
 
+    // Pixels are already rotated upright: express the metadata in display
+    // orientation so build_layout does not swap the dimensions a second time.
     let mut meta = source.metadata.clone();
     meta.width = oriented.width;
     meta.height = oriented.height;
+    meta.orientation = 1;
     let plan = build_layout(&meta, &opts);
 
     let t = Instant::now();
@@ -214,7 +217,14 @@ pub fn render_bytes(source: &PhotoSource, jpeg_bytes: &[u8], output: &Path, opts
     let t = Instant::now();
     let patched_exif = source.exif_app1.as_ref().map(|app1| patch_exif_app1(app1, plan.canvas_w, plan.canvas_h, PLATEN_SOFTWARE));
     let icc_raw = source.icc.as_ref().map(|p| p.raw());
-    let assembled = jpeg::assemble(&encoded, patched_exif.as_deref(), icc_raw, DEFAULT_DPI, PLATEN_COMMENT)?;
+    let assembled = jpeg::assemble_with_extras(
+        &encoded,
+        patched_exif.as_deref(),
+        icc_raw,
+        &source.jpeg.extra_segments,
+        DEFAULT_DPI,
+        PLATEN_COMMENT,
+    )?;
 
     // Verify container-level metadata on the assembled stream.
     let out_info = jpeg::parse(&assembled)?;
@@ -303,14 +313,10 @@ fn exif_equivalent(src_app1: &[u8], out_app1: &[u8], new_w: u32, new_h: u32) -> 
     }
     // Dimensions are patched in place when the source carried them; when the
     // source had no dimension tags there is nothing to keep in sync.
-    if let Some((src_w, src_h)) = crate::exif_meta::exif_raw_dimensions(src_app1) {
-        let _ = (src_w, src_h);
-        if let Some((w, h)) = crate::exif_meta::exif_raw_dimensions(out_app1) {
-            if (w, h) != (new_w, new_h) {
-                return false;
-            }
-        } else {
-            return false;
+    if crate::exif_meta::exif_raw_dimensions(src_app1).is_some_and(|(w, h)| w != 0 && h != 0) {
+        match crate::exif_meta::exif_raw_dimensions(out_app1).filter(|&(w, h)| w != 0 && h != 0) {
+            Some((w, h)) if (w, h) == (new_w, new_h) => {}
+            _ => return false,
         }
     }
     true

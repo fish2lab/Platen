@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -7,7 +8,7 @@ use platen_core::batch::{plan_jobs, run_batch};
 use platen_core::image::{encode_jpeg, RgbImage};
 use platen_core::preview::{display_image_from_bytes, render_preview, render_thumbnail, DISPLAY_BASE_LONG_EDGE, PREVIEW_SHEET_WIDTH};
 use platen_core::render::render_file;
-use platen_core::source::{list_photos, PhotoSource};
+use platen_core::source::{list_photos, natural_cmp, PhotoSource};
 use platen_core::verify::verify_export;
 use platen_core::{FrameOptions, FrameStyle, MatSurface};
 use rayon::prelude::*;
@@ -77,9 +78,9 @@ enum Command {
         no_caption: bool,
         #[arg(long, default_value_t = 1)]
         plate: u32,
-        #[arg(long, default_value_t = PREVIEW_SHEET_WIDTH)]
+        #[arg(long, default_value_t = PREVIEW_SHEET_WIDTH, value_parser = clap::value_parser!(u32).range(2..=32768))]
         width: u32,
-        #[arg(long, default_value_t = 95)]
+        #[arg(long, default_value_t = 95, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: u8,
     },
     /// Render one full-resolution framed export.
@@ -97,7 +98,7 @@ enum Command {
         no_caption: bool,
         #[arg(long, default_value_t = 1)]
         plate: u32,
-        #[arg(long, default_value_t = 96)]
+        #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: u8,
         #[arg(long)]
         json: bool,
@@ -119,7 +120,7 @@ enum Command {
         no_hairline: bool,
         #[arg(long)]
         no_caption: bool,
-        #[arg(long, default_value_t = 96)]
+        #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: u8,
         #[arg(long)]
         jobs: Option<usize>,
@@ -150,7 +151,7 @@ enum Command {
     /// Measure import, preview, single 100MP export and batch export performance.
     Bench {
         dir: PathBuf,
-        #[arg(long, default_value_t = 96)]
+        #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u8).range(1..=100))]
         quality: u8,
         #[arg(long)]
         jobs: Option<usize>,
@@ -176,6 +177,7 @@ fn base_options(surface: SurfaceArg, style: StyleArg, no_hairline: bool, no_capt
 
 fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
+    let mut seen = HashSet::new();
     for path in inputs {
         if path.is_dir() {
             files.extend(list_photos(path)?);
@@ -185,8 +187,13 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
             bail!("input not found: {}", path.display());
         }
     }
-    files.sort();
-    files.dedup();
+    // Deduplicate, then keep the same natural file ordering the app filmstrip uses.
+    files.retain(|p| seen.insert(p.clone()));
+    files.sort_by(|a, b| {
+        let an = a.file_name().unwrap_or_default().to_string_lossy();
+        let bn = b.file_name().unwrap_or_default().to_string_lossy();
+        natural_cmp(&an, &bn).then_with(|| a.cmp(b))
+    });
     Ok(files)
 }
 
@@ -318,7 +325,7 @@ fn cmd_batch(
         bail!("no input photos found");
     }
     let files: Vec<PathBuf> = files.into_iter().filter(|f| f.is_file()).collect();
-    let workers = jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8));
+    let workers = jobs.unwrap_or_else(default_workers);
     let batch_jobs = plan_jobs(&files, out_dir, variants, None);
     let _ = opts;
     let summary = run_batch(
@@ -354,6 +361,12 @@ fn cmd_batch(
     Ok(())
 }
 
+/// Default bounded worker pool: matches the app (2..=6) so 100MP exports stay
+/// within a predictable memory envelope (roughly 0.7–1.2 GB peak per worker).
+fn default_workers() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 6)
+}
+
 fn cmd_bench(dir: &Path, quality: u8, jobs: Option<usize>, out_dir: Option<&Path>, opts: &FrameOptions, as_json: bool) -> Result<()> {
     let files = list_photos(dir).with_context(|| format!("listing {}", dir.display()))?;
     if files.is_empty() {
@@ -363,7 +376,7 @@ fn cmd_bench(dir: &Path, quality: u8, jobs: Option<usize>, out_dir: Option<&Path
     let sources: Vec<PhotoSource> = files.iter().filter_map(|p| PhotoSource::from_path(p).ok()).collect();
     let import_ms = t.elapsed().as_secs_f64() * 1000.0;
 
-    let workers = jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8));
+    let workers = jobs.unwrap_or_else(default_workers);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
     let t = Instant::now();
     let thumbs: Vec<_> = pool.install(|| files.par_iter().map(|p| {
@@ -376,7 +389,9 @@ fn cmd_bench(dir: &Path, quality: u8, jobs: Option<usize>, out_dir: Option<&Path
 
     // Preview pipeline benchmark across every photo and a 3-surface × 3-style matrix
     // for the largest photo.
-    let biggest = sources.iter().max_by_key(|s| s.metadata.width as u64 * s.metadata.height as u64).unwrap().clone();
+    let Some(biggest) = sources.iter().max_by_key(|s| s.metadata.width as u64 * s.metadata.height as u64).cloned() else {
+        bail!("no readable JPEG photos in {}", dir.display());
+    };
     let bytes = std::fs::read(&biggest.path)?;
     let mut base_times = Vec::new();
     let mut base = None;

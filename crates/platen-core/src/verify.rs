@@ -41,17 +41,14 @@ pub fn verify_export(input: &Path, output: &Path, opts: &FrameOptions, check_pix
     let in_head = read_jpeg_head(input)?;
     let out_head = read_jpeg_head(output)?;
     let in_info = jpeg::parse(&in_head)?;
-    let mut out_info = jpeg::parse(&out_head)?;
-    // The head file may be truncated right after SOS; dimensions/segments are complete.
-    if out_info.exif_app1.is_none() {
-        out_info = jpeg::parse(&out_head)?;
-    }
+    let out_info = jpeg::parse(&out_head)?;
     let in_meta = parse_metadata(&in_info);
     let out_meta = parse_metadata(&out_info);
     let mut expected_meta = in_meta.clone();
     let (ow, oh) = expected_meta.oriented_dimensions();
     expected_meta.width = ow;
     expected_meta.height = oh;
+    expected_meta.orientation = 1;
     let plan = build_layout(&expected_meta, opts);
     let mut checks = Vec::new();
 
@@ -79,6 +76,33 @@ pub fn verify_export(input: &Path, output: &Path, opts: &FrameOptions, check_pix
         ),
     });
 
+    // Compare preserved APPn/COM segments against the source, ignoring the one
+    // Platen-owned COM segment that export appends (unless the source itself
+    // already carried an identical comment).
+    let platen_comment = (0xFEu8, crate::render::PLATEN_COMMENT.as_bytes().to_vec());
+    let mut out_extras = out_info.extra_segments.clone();
+    let src_platen = in_info.extra_segments.iter().filter(|s| **s == platen_comment).count();
+    let out_platen = out_extras.iter().filter(|s| **s == platen_comment).count();
+    if out_platen > src_platen {
+        if let Some(pos) = out_extras.iter().position(|s| *s == platen_comment) {
+            out_extras.remove(pos);
+        }
+    }
+    let extras_ok = in_info.extra_segments == out_extras;
+    checks.push(VerifyCheck {
+        name: "extra_metadata_segments".into(),
+        ok: extras_ok,
+        detail: if extras_ok {
+            format!("{} preserved APPn/COM segment(s)", in_info.extra_segments.len())
+        } else {
+            format!(
+                "source {} segment(s), output {} segment(s) — XMP/IPTC/FlashPix/COM not preserved",
+                in_info.extra_segments.len(),
+                out_extras.len()
+            )
+        },
+    });
+
     let mut mismatches: Vec<String> = Vec::new();
     compare_meta("Make", &in_meta.make, &out_meta.make, &mut mismatches);
     compare_meta("Model", &in_meta.model, &out_meta.model, &mut mismatches);
@@ -92,21 +116,37 @@ pub fn verify_export(input: &Path, output: &Path, opts: &FrameOptions, check_pix
     compare_meta("Copyright", &in_meta.copyright, &out_meta.copyright, &mut mismatches);
     compare_meta("SerialNumber", &in_meta.serial, &out_meta.serial, &mut mismatches);
     compare_meta("FilmSimulation", &in_meta.film_simulation, &out_meta.film_simulation, &mut mismatches);
-    compare_meta("Orientation", &Some(in_meta.orientation.to_string()), &Some(out_meta.orientation.to_string()), &mut mismatches);
+    // Export normalizes Orientation to 1 (pixels are rotated upright and the
+    // dimension tags are rewritten); anything else would double-rotate viewers.
+    if out_meta.orientation != 1 {
+        mismatches.push(format!("Orientation: expected 1 (normalized), source {} -> output {}", in_meta.orientation, out_meta.orientation));
+    }
     checks.push(VerifyCheck {
         name: "exif_capture_fields".into(),
         ok: mismatches.is_empty(),
         detail: if mismatches.is_empty() { "all capture fields preserved".into() } else { mismatches.join("; ") },
     });
 
-    let dim_tags_ok = match out_info.exif_app1.as_deref().and_then(exif_raw_dimensions) {
-        Some((w, h)) => (w, h) == (plan.canvas_w, plan.canvas_h),
-        None => in_info.exif_app1.is_none(),
+    // `exif_raw_dimensions` reports (0, 0) when the EXIF block carries no
+    // pixel-dimension tags; the in-place patcher only rewrites tags that exist.
+    let in_dim_tags = in_info.exif_app1.as_deref().and_then(exif_raw_dimensions).filter(|&(w, h)| w != 0 && h != 0);
+    let out_dim_tags = out_info.exif_app1.as_deref().and_then(exif_raw_dimensions).filter(|&(w, h)| w != 0 && h != 0);
+    let (dim_tags_ok, dim_tags_detail) = match (in_dim_tags, out_dim_tags) {
+        (Some(_), Some((w, h))) => (
+            (w, h) == (plan.canvas_w, plan.canvas_h),
+            format!("exif dimension tags -> {w}x{h} (expected {}x{})", plan.canvas_w, plan.canvas_h),
+        ),
+        (Some(_), None) => (false, format!("exif dimension tags missing in output (expected {}x{})", plan.canvas_w, plan.canvas_h)),
+        (None, None) => (true, "source had no exif dimension tags; output has none".into()),
+        (None, Some((w, h))) => (
+            (w, h) == (plan.canvas_w, plan.canvas_h),
+            format!("output exif dimension tags -> {w}x{h} (source had none)"),
+        ),
     };
     checks.push(VerifyCheck {
         name: "exif_dimension_tags".into(),
         ok: dim_tags_ok,
-        detail: format!("exif dimension tags -> {}x{}", plan.canvas_w, plan.canvas_h),
+        detail: dim_tags_detail,
     });
 
     let makernote_ok = match (&in_meta.film_simulation, &out_meta.film_simulation) {

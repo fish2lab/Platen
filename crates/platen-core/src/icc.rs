@@ -105,6 +105,9 @@ fn parse_description(raw: &[u8]) -> Option<String> {
         let kind = &data[0..4];
         if kind == b"desc" || kind == b"text" {
             // v2 textDescriptionType: sig(4), reserved(4), ASCII count(4), bytes…
+            if data.len() < 12 {
+                return None;
+            }
             let count = u32::from_be_bytes(data[8..12].try_into().ok()?) as usize;
             let start = 12usize;
             let stop = (start + count).min(data.len());
@@ -113,18 +116,27 @@ fn parse_description(raw: &[u8]) -> Option<String> {
                 return Some(text);
             }
         } else if kind == b"mluc" {
+            if data.len() < 16 {
+                return None;
+            }
             let records = u32::from_be_bytes(data[8..12].try_into().ok()?) as usize;
             let rec_len = u32::from_be_bytes(data[12..16].try_into().ok()?) as usize;
+            let stride = rec_len.max(12);
             for r in 0..records.min(8) {
-                let base = 16 + r * rec_len.max(12);
+                let Some(base) = r.checked_mul(stride).and_then(|v| v.checked_add(16)) else {
+                    break;
+                };
                 if base + 12 > data.len() {
                     break;
                 }
                 let len = u32::from_be_bytes(data[base..base + 4].try_into().ok()?) as usize;
                 let off = u32::from_be_bytes(data[base + 4..base + 8].try_into().ok()?) as usize;
                 let lang = &data[base + 8..base + 10];
-                if off + len <= data.len() && (lang == b"en" || r == 0) {
-                    let units: Vec<u16> = data[off..off + len]
+                let Some(end) = off.checked_add(len) else {
+                    continue;
+                };
+                if end <= data.len() && (lang == b"en" || r == 0) {
+                    let units: Vec<u16> = data[off..end]
                         .chunks_exact(2)
                         .map(|c| u16::from_be_bytes([c[0], c[1]]))
                         .collect();

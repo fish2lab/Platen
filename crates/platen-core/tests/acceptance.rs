@@ -269,29 +269,59 @@ fn keyline_gap_is_resolution_independent() {
 fn exif_thumbnail_is_regenerated_in_place() {
     let tmp = TempDir::new("platen-accept-thumb");
     let (w, h) = (400u32, 300u32);
-    let src_thumb = encode_jpeg(&gradient(160, 120).pixels, 160, 120, 90, Subsamp::Sub2x2).unwrap();
-    let exif = with_ifd1_thumbnail(&build_exif_app1(w, h, 1, "Capture One Macintosh", 4, true), &src_thumb);
-    let input = tmp.path.join("in.jpg");
-    write_jpeg(&input, &gradient(w, h), Some(&exif), None, &[]);
-    let output = tmp.path.join("out.jpg");
-    let report = render_file(&input, &output, &FrameOptions::new().with_surface(MatSurface::DarkroomCharcoal), 92).unwrap();
+    let base_exif = build_exif_app1(w, h, 1, "Capture One Macintosh", 4, true);
+    let options = FrameOptions::new().with_surface(MatSurface::DarkroomCharcoal);
+    let render_with = |name: &str, exif: &[u8]| {
+        let input = tmp.path.join(format!("{name}.jpg"));
+        write_jpeg(&input, &gradient(w, h), Some(exif), None, &[]);
+        let output = tmp.path.join(format!("{name}-out.jpg"));
+        let report = render_file(&input, &output, &options, 92).unwrap();
+        let info = jpeg::parse(&std::fs::read(&output).unwrap()).unwrap();
+        (report, info)
+    };
+    let assert_framed_thumb = |info: &jpeg::JpegInfo, app1: &[u8]| {
+        let thumb = ifd1_thumbnail(app1).expect("thumbnail still linked");
+        let decoded = decode_jpeg_full(&thumb).unwrap();
+        let canvas_aspect = info.width as f32 / info.height as f32;
+        let thumb_aspect = decoded.width as f32 / decoded.height as f32;
+        assert!((canvas_aspect - thumb_aspect).abs() < 0.02, "thumbnail {}x{} vs canvas {}x{}", decoded.width, decoded.height, info.width, info.height);
+        // Top-left pixel is darkroom mat, not the source gradient.
+        assert!(decoded.pixels[..3].iter().all(|&c| c < 40), "{:?}", &decoded.pixels[..3]);
+    };
+
+    // Trailing slot far too small for any JPEG (Capture One reserves ~1 KB
+    // for panoramas): the APP1 grows to fit the new thumbnail.
+    let tiny_trailing = with_ifd1_thumbnail(&base_exif, &[0xFF, 0xD8, 0xFF, 0xD9], &[]);
+    let (report, info) = render_with("trailing", &tiny_trailing);
     assert_eq!(report.exif_thumbnail, Some(ThumbnailUpdate::Replaced));
+    let out_exif = info.exif_app1.clone().unwrap();
+    assert!(out_exif.len() > tiny_trailing.len());
+    assert_framed_thumb(&info, &out_exif);
 
-    let out_info = jpeg::parse(&std::fs::read(&output).unwrap()).unwrap();
-    let out_exif = out_info.exif_app1.unwrap();
-    assert_eq!(out_exif.len(), exif.len(), "APP1 length must not change");
-    let thumb = ifd1_thumbnail(&out_exif).expect("thumbnail still linked");
-    let decoded = decode_jpeg_full(&thumb).unwrap();
-    let canvas_aspect = out_info.width as f32 / out_info.height as f32;
-    let thumb_aspect = decoded.width as f32 / decoded.height as f32;
-    assert!((canvas_aspect - thumb_aspect).abs() < 0.02, "thumbnail {}x{} vs canvas {}x{}", decoded.width, decoded.height, out_info.width, out_info.height);
-    // Top-left pixel is darkroom mat, not the source gradient.
-    assert!(decoded.pixels[..3].iter().all(|&c| c < 40), "{:?}", &decoded.pixels[..3]);
+    // Slot followed by other data: written in place, APP1 length and the
+    // trailing bytes untouched.
+    let src_thumb = encode_jpeg(&gradient(160, 120).pixels, 160, 120, 90, Subsamp::Sub2x2).unwrap();
+    let trailer = b"not-a-thumbnail-trailer-bytes".as_slice();
+    let inner = with_ifd1_thumbnail(&base_exif, &src_thumb, trailer);
+    let (report, info) = render_with("inner", &inner);
+    assert_eq!(report.exif_thumbnail, Some(ThumbnailUpdate::Replaced));
+    let out_exif = info.exif_app1.clone().unwrap();
+    assert_eq!(out_exif.len(), inner.len(), "in-place slot must not change APP1 length");
+    assert!(out_exif.ends_with(trailer));
+    assert_framed_thumb(&info, &out_exif);
 
-    // A slot too small for any JPEG unlinks IFD1 instead of keeping a stale preview.
-    let mut tiny = exif.clone();
-    assert_eq!(refresh_thumbnail(&mut tiny, |_| None), ThumbnailUpdate::Removed);
-    assert!(ifd1_thumbnail(&tiny).is_none());
+    // An inner slot too small for any JPEG unlinks IFD1 instead of keeping a stale preview.
+    let mut tiny_inner = with_ifd1_thumbnail(&base_exif, &[0xFF, 0xD8, 0xFF, 0xD9], trailer);
+    let before = tiny_inner.len();
+    assert_eq!(refresh_thumbnail(&mut tiny_inner, |cap| (cap >= 64).then(Vec::new)), ThumbnailUpdate::Removed);
+    assert_eq!(tiny_inner.len(), before);
+    assert!(ifd1_thumbnail(&tiny_inner).is_none());
+    // Growth is capped by the 64 KB segment limit.
+    let mut capped = tiny_trailing.clone();
+    assert_eq!(refresh_thumbnail(&mut capped, |cap| Some(vec![0; cap + 1])), ThumbnailUpdate::Removed);
+    let mut filled = tiny_trailing.clone();
+    assert_eq!(refresh_thumbnail(&mut filled, |cap| Some(vec![0; cap])), ThumbnailUpdate::Replaced);
+    assert_eq!(filled.len(), platen_core::exif_meta::MAX_APP1_PAYLOAD);
     let mut none = build_exif_app1(w, h, 1, "x", 4, false);
     assert_eq!(refresh_thumbnail(&mut none, |_| unreachable!()), ThumbnailUpdate::Absent);
 }
@@ -397,7 +427,9 @@ fn style_labels_do_not_collide_with_the_caption_toggle() {
 
 /// Append an IFD1 (JPEG thumbnail) to a little-endian EXIF APP1 built by
 /// `build_exif_app1` and link it from IFD0.
-fn with_ifd1_thumbnail(app1: &[u8], thumb: &[u8]) -> Vec<u8> {
+/// Link an IFD1 JPEG thumbnail at the end of the TIFF, optionally followed by
+/// unrelated `trailer` bytes.
+fn with_ifd1_thumbnail(app1: &[u8], thumb: &[u8], trailer: &[u8]) -> Vec<u8> {
     let mut tiff = app1[6..].to_vec();
     let ifd0 = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
     let n0 = u16::from_le_bytes([tiff[ifd0], tiff[ifd0 + 1]]) as usize;
@@ -414,6 +446,7 @@ fn with_ifd1_thumbnail(app1: &[u8], thumb: &[u8]) -> Vec<u8> {
     }
     tiff.extend_from_slice(&0u32.to_le_bytes());
     tiff.extend_from_slice(thumb);
+    tiff.extend_from_slice(trailer);
     let mut out = b"Exif\0\0".to_vec();
     out.extend_from_slice(&tiff);
     out

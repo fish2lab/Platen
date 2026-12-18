@@ -182,13 +182,11 @@ pub fn format_number(v: f64) -> String {
 }
 
 fn pretty_camera_model(make: &str, model: &str) -> String {
-    if make == "FUJIFILM" {
-        if let Some(rest) = model.strip_prefix("GFX") {
-            if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+    if make == "FUJIFILM"
+        && let Some(rest) = model.strip_prefix("GFX")
+            && rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                 return format!("GFX {rest}");
             }
-        }
-    }
     model.to_string()
 }
 
@@ -233,16 +231,14 @@ fn pretty_lens_name(input: &str) -> String {
         .split_whitespace()
         .map(|tok| {
             let mut t = tok.to_string();
-            if let Some(rest) = t.strip_prefix("F/") {
-                if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            if let Some(rest) = t.strip_prefix("F/")
+                && rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
                     t = format!("F{rest}");
                 }
-            }
-            if let Some(head) = t.strip_suffix(".0") {
-                if !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()) {
+            if let Some(head) = t.strip_suffix(".0")
+                && !head.is_empty() && head.chars().all(|c| c.is_ascii_digit()) {
                     t = head.to_string();
                 }
-            }
             t
         })
         .collect();
@@ -284,7 +280,7 @@ pub fn aspect_label(w: u32, h: u32) -> String {
     }
 }
 
-fn field<'a>(exif: &'a Exif, tag: Tag) -> Option<&'a Field> {
+fn field(exif: &Exif, tag: Tag) -> Option<&Field> {
     exif.get_field(tag, In::PRIMARY)
 }
 
@@ -552,8 +548,8 @@ fn patch_ifd(
                 }
             }
             0x0131 if depth <= 1 => {
-                if let Some(sw) = software {
-                    if sw.len() + 1 <= count {
+                if let Some(sw) = software
+                    && sw.len() < count {
                         let data_at = if count <= 4 { val_at } else { read_u32(tiff, val_at, little)? as usize };
                         if data_at + count <= tiff.len() {
                             for b in &mut tiff[data_at..data_at + count] {
@@ -562,7 +558,6 @@ fn patch_ifd(
                             tiff[data_at..data_at + sw.len()].copy_from_slice(sw);
                         }
                     }
-                }
             }
             0x8769 if depth == 0 && count == 1 && typ == 4 => {
                 exif_ifd = read_u32(tiff, val_at, little).map(|v| v as usize);
@@ -576,11 +571,10 @@ fn patch_ifd(
     // Follow the next-IFD chain (IFD1 = thumbnail) to normalize its orientation.
     if depth == 0 {
         let next_at = off + 2 + n * 12;
-        if let Some(next) = read_u32(tiff, next_at, little) {
-            if next != 0 && (next as usize) < tiff.len() {
+        if let Some(next) = read_u32(tiff, next_at, little)
+            && next != 0 && (next as usize) < tiff.len() {
                 let _ = patch_ifd(tiff, little, next as usize, new_w, new_h, None, 2);
             }
-        }
     }
     Some(())
 }
@@ -628,16 +622,24 @@ pub enum ThumbnailUpdate {
     Removed,
 }
 
-/// Replace the IFD1 JPEG thumbnail with `encode(capacity)` in place.
+/// Largest APP1 payload a JPEG segment can carry (65535 minus the length field).
+pub const MAX_APP1_PAYLOAD: usize = 65_533;
+
+/// Replace the IFD1 JPEG thumbnail with `encode(capacity)`.
 ///
 /// The thumbnail shows the *source* photo; after framing it would be served
 /// by thumbnail APIs (ImageIO's `CreateThumbnailFromImageIfAbsent`) as an
-/// unframed, differently-proportioned preview. The new JPEG is written into
-/// the old slot, `JPEGInterchangeFormatLength` is updated and the tail is
-/// zeroed, so every other offset in the TIFF stays valid and the APP1 length
-/// never changes. If nothing fits, IFD0's next-IFD link is cleared.
-pub fn refresh_thumbnail(app1: &mut [u8], encode: impl FnOnce(usize) -> Option<Vec<u8>>) -> ThumbnailUpdate {
+/// unframed, differently-proportioned preview. Only the thumbnail bytes and
+/// `JPEGInterchangeFormatLength` change, so every other offset in the TIFF
+/// stays valid:
+/// - thumbnail is the last blob of the TIFF (the common layout): the APP1 is
+///   resized to fit the new JPEG, up to the 64 KB segment limit;
+/// - otherwise it is written into the old slot and the tail is zeroed.
+///
+/// If nothing fits, IFD0's next-IFD link is cleared.
+pub fn refresh_thumbnail(app1: &mut Vec<u8>, encode: impl FnOnce(usize) -> Option<Vec<u8>>) -> ThumbnailUpdate {
     let base = if app1.starts_with(crate::jpeg::EXIF_PREFIX) { 6 } else { 0 };
+    let max_tiff = MAX_APP1_PAYLOAD.saturating_sub(base);
     let Some(tiff) = app1.get_mut(base..) else { return ThumbnailUpdate::Absent };
     let little = match tiff.get(0..2) {
         Some(b"II") => true,
@@ -671,11 +673,18 @@ pub fn refresh_thumbnail(app1: &mut [u8], encode: impl FnOnce(usize) -> Option<V
     if off.checked_add(cap).is_none_or(|end| end > tiff.len()) || cap < 4 {
         return unlink(tiff);
     }
-    match encode(cap) {
-        Some(thumb) if thumb.len() <= cap => {
-            tiff[off..off + thumb.len()].copy_from_slice(&thumb);
-            tiff[off + thumb.len()..off + cap].fill(0);
+    let trailing = off + cap == tiff.len();
+    let capacity = if trailing { max_tiff.saturating_sub(off).max(cap) } else { cap };
+    match encode(capacity) {
+        Some(thumb) if thumb.len() <= capacity => {
             write_u32(tiff, len_e + 8, thumb.len() as u32, little);
+            if trailing {
+                app1.truncate(base + off);
+                app1.extend_from_slice(&thumb);
+            } else {
+                tiff[off..off + thumb.len()].copy_from_slice(&thumb);
+                tiff[off + thumb.len()..off + cap].fill(0);
+            }
             ThumbnailUpdate::Replaced
         }
         _ => unlink(tiff),

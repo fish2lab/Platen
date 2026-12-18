@@ -36,7 +36,7 @@ impl RgbImage {
     /// Convert to the BGRA layout GPUI's RenderImage expects.
     pub fn to_bgra(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.width as usize * self.height as usize * 4);
-        for px in self.pixels.chunks_exact(3) {
+        for px in self.pixels.as_chunks::<3>().0 {
             out.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
         out
@@ -181,7 +181,7 @@ pub fn orient_into(src: &RgbImage, orientation: u16, dst: &mut [u8], pitch: usiz
     let s = src.pixels.as_slice();
     dst.par_chunks_mut(pitch).take(nh).enumerate().for_each(|(dy, out)| {
         let mut si = base + dy as isize * step_y;
-        for px in out[..nw * 3].chunks_exact_mut(3) {
+        for px in out[..nw * 3].as_chunks_mut::<3>().0 {
             let i = si as usize;
             px.copy_from_slice(&s[i..i + 3]);
             si += step_x;

@@ -114,14 +114,13 @@ pub fn parse(data: &[u8]) -> Result<JpegInfo> {
                 Some(reason) => info.dropped_segments.push(reason.to_string()),
                 None => info.extra_segments.push((marker, payload.to_vec())),
             },
-            m if is_sof(m) => {
-                if payload.len() >= 6 {
+            m if is_sof(m)
+                && payload.len() >= 6 => {
                     info.precision = payload[0];
                     info.height = u16::from_be_bytes([payload[1], payload[2]]) as u32;
                     info.width = u16::from_be_bytes([payload[3], payload[4]]) as u32;
                     info.components = payload[5];
                 }
-            }
             _ => {}
         }
         pos += seg_len;

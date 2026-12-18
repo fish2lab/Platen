@@ -192,7 +192,7 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
         }
     }
     // Deduplicate, then keep the same natural file ordering the app filmstrip uses.
-    files.retain(|p| seen.insert(p.clone()));
+    files.retain(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
     files.sort_by(|a, b| {
         let an = a.file_name().unwrap_or_default().to_string_lossy();
         let bn = b.file_name().unwrap_or_default().to_string_lossy();
@@ -367,7 +367,7 @@ fn cmd_batch(args: BatchArgs) -> Result<()> {
 }
 
 /// Default bounded worker pool: matches the app (2..=6) so 100MP exports stay
-/// within a predictable memory envelope (roughly 0.7–1.2 GB peak per worker).
+/// within a predictable memory envelope (roughly 0.6–0.7 GB peak per 100MP worker).
 fn default_workers() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 6)
 }

@@ -122,11 +122,10 @@ fn default_folder() -> PathBuf {
     if dev.is_dir() {
         return dev;
     }
-    if cwd.parent().is_none() {
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if cwd.parent().is_none()
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             let pictures = home.join("Pictures");
             return if pictures.is_dir() { pictures } else { home };
         }
-    }
     cwd
 }

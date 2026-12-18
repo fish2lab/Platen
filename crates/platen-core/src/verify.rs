@@ -206,7 +206,7 @@ fn mean_rgb(img: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32) -> Option<[u8; 3
     let mut sum = [0u64; 3];
     for y in y0..y1 {
         let row = &img.pixels[(y as usize * img.width as usize + x0 as usize) * 3..(y as usize * img.width as usize + x1 as usize) * 3];
-        for px in row.chunks_exact(3) {
+        for px in row.as_chunks::<3>().0 {
             for c in 0..3 {
                 sum[c] += px[c] as u64;
             }

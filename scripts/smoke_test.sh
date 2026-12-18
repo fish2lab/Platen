@@ -377,6 +377,18 @@ PY
   return 0
 }
 
+# Plate number the batch manifest recorded for an input basename.
+manifest_plate() {
+  python3 - "$1" "$2" <<'PY2'
+import json, os, sys
+for rec in json.load(open(sys.argv[1], encoding="utf-8"))["outputs"]:
+    if os.path.basename(rec["input"]) == sys.argv[2]:
+        print(rec["plate"])
+        sys.exit(0)
+sys.exit(1)
+PY2
+}
+
 # Run one verify invocation with --pixels; returns non-zero on failure.
 run_verify() {
   local input="$1" output="$2" surface="$3" style="$4" plate="$5"
@@ -414,26 +426,25 @@ step_verify() {
   if ! run_verify "$src158" "$OUT_DIR/render_darkroom_colophon.jpg" darkroom colophon "$plate158"; then
     failed=$((failed + 1))
   fi
-  # batch has no --plate flag and always renders plate 1, so verify batch outputs with plate 1.
-  if ! run_verify "$src158" "$OUT_DIR/batch/_FSH0158__darkroom__colophon.jpg" darkroom colophon 1; then
-    failed=$((failed + 1))
-  fi
-  if [ -f "$TEST_DIR/A 2.jpg" ]; then
-    if ! run_verify "$TEST_DIR/A 2.jpg" "$OUT_DIR/batch/A 2__darkroom__colophon.jpg" darkroom colophon 1; then
+  # Batch numbers plates in natural file order (like the app's filmstrip);
+  # take each output's plate from the manifest and check it agrees.
+  local name plate expected
+  for name in "_FSH0158.jpg" "A 2.jpg" "DSCF0181.JPG"; do
+    if [ ! -f "$TEST_DIR/$name" ]; then
+      fail "missing test photo: $TEST_DIR/$name"
+      failed=$((failed + 1))
+      continue
+    fi
+    plate="$(manifest_plate "$OUT_DIR/batch_manifest.json" "$name")" || { fail "no manifest entry for $name"; failed=$((failed + 1)); continue; }
+    expected="$(plate_for_basename "$name")"
+    if [ "$plate" != "$expected" ]; then
+      fail "batch plate for $name is $plate, natural order says $expected"
       failed=$((failed + 1))
     fi
-  else
-    fail "missing test photo: $TEST_DIR/A 2.jpg"
-    failed=$((failed + 1))
-  fi
-  if [ -f "$TEST_DIR/DSCF0181.JPG" ]; then
-    if ! run_verify "$TEST_DIR/DSCF0181.JPG" "$OUT_DIR/batch/DSCF0181__darkroom__colophon.jpg" darkroom colophon 1; then
+    if ! run_verify "$TEST_DIR/$name" "$OUT_DIR/batch/${name%.*}__darkroom__colophon.jpg" darkroom colophon "$plate"; then
       failed=$((failed + 1))
     fi
-  else
-    fail "missing test photo: $TEST_DIR/DSCF0181.JPG"
-    failed=$((failed + 1))
-  fi
+  done
 
   if [ "$failed" -ne 0 ]; then
     fail "$failed verification case(s) failed"

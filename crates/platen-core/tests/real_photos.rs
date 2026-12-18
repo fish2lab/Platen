@@ -20,12 +20,7 @@ fn test_dir() -> Option<PathBuf> {
         manifest.join("test"),
         PathBuf::from("test"),
     ];
-    for c in candidates {
-        if c.join("_FSH0158.jpg").is_file() && c.join("DSCF0181.JPG").is_file() {
-            return Some(c);
-        }
-    }
-    None
+    candidates.into_iter().find(|c| c.join("_FSH0158.jpg").is_file() && c.join("DSCF0181.JPG").is_file())
 }
 
 /// Render two real photos at quality 92 with distinct surface/style pairs,

@@ -1335,11 +1335,10 @@ impl PlatenApp {
             if let Some(film) = m.film_simulation.as_deref() {
                 meta_rows.push(meta_row("胶片", film.to_uppercase()));
             }
-            if let Some(raw) = m.date_time_original.as_deref() {
-                if let Some(date) = ui_date(raw) {
+            if let Some(raw) = m.date_time_original.as_deref()
+                && let Some(date) = ui_date(raw) {
                     meta_rows.push(meta_row("日期", date));
                 }
-            }
             let icc = entry.icc_desc.clone().unwrap_or_else(|| {
                 if entry.has_icc {
                     "未命名 ICC".to_string()
@@ -1373,8 +1372,7 @@ impl PlatenApp {
                 .into_any_element(),
         );
 
-        let mut inspector_children: Vec<AnyElement> = Vec::new();
-        inspector_children.push(
+        let inspector_children: Vec<AnyElement> = vec![
             div()
                 .id("inspector-scroll")
                 .flex_1()
@@ -1386,8 +1384,8 @@ impl PlatenApp {
                 .pb(px(8.))
                 .child(div().flex().flex_col().children(blocks))
                 .into_any_element(),
-        );
-        inspector_children.push(self.render_inspector_footer());
+            self.render_inspector_footer(),
+        ];
 
         div()
             .w(px(INSPECTOR_W))
@@ -1879,18 +1877,16 @@ fn ui_date(raw: &str) -> Option<String> {
 }
 
 fn display_path(path: &Path) -> String {
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Ok(rel) = path.strip_prefix(&cwd) {
+    if let Ok(cwd) = std::env::current_dir()
+        && let Ok(rel) = path.strip_prefix(&cwd) {
             let s = rel.display().to_string();
             return if s.is_empty() { ".".into() } else { format!("{s}/") };
         }
-    }
     let s = path.display().to_string();
-    if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
-        if let Some(rest) = s.strip_prefix(&home) {
+    if let Some(home) = std::env::var_os("HOME").and_then(|h| h.into_string().ok())
+        && let Some(rest) = s.strip_prefix(&home) {
             return format!("~{rest}");
         }
-    }
     s
 }
 

@@ -226,7 +226,7 @@ fn parse_description(raw: &[u8]) -> Option<String> {
                     continue;
                 };
                 if lang == b"en" || r == 0 {
-                    let units: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                    let units: Vec<u16> = text.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
                     let text = String::from_utf16_lossy(&units).trim_matches('\0').trim().to_string();
                     if !text.is_empty() {
                         return Some(text);

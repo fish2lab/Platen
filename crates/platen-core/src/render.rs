@@ -305,8 +305,15 @@ fn exif_thumbnail_jpeg(canvas: &RgbImage, capacity: usize) -> Option<Vec<u8>> {
     // Supersampling reads a few hundred thousand canvas pixels instead of all
     // 150 M; at 160 px the result is indistinguishable from a full convolution.
     let small = resize_rgb_with(canvas, tw, th, ResizeAlg::SuperSampling(FilterType::Lanczos3, 4)).ok()?;
-    for q in [85u8, 72, 60, 45, 30, 15] {
-        let enc = encode_jpeg(&small.pixels, tw, th, q, turbojpeg::Subsamp::Sub2x2).ok()?;
+    let mut compressor = turbojpeg::Compressor::new().ok()?;
+    compressor.set_subsamp(turbojpeg::Subsamp::Sub2x2).ok()?;
+    // Optimized Huffman tables save ~300 B of DHT, which matters for the
+    // ~1 KB in-place slots some exporters reserve.
+    compressor.set_optimize(true).ok()?;
+    for q in [85, 72, 60, 45, 30, 15] {
+        compressor.set_quality(q).ok()?;
+        let img = turbojpeg::Image { pixels: small.pixels.as_slice(), width: tw as usize, height: th as usize, pitch: tw as usize * 3, format: turbojpeg::PixelFormat::RGB };
+        let enc = compressor.compress_to_vec(img).ok()?;
         let body = jpeg::scan_body(&enc).ok()?;
         if body.len() + 2 <= capacity {
             let mut out = Vec::with_capacity(body.len() + 2);

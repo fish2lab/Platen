@@ -46,11 +46,10 @@ fn store() -> &'static FontStore {
 fn query_face(family: &str, weight: u16, italic: bool) -> Option<FaceData> {
     let st = store();
     let key = FaceKey { family: family.to_string(), weight, italic };
-    if let Ok(cache) = st.cache.lock() {
-        if let Some(hit) = cache.get(&key) {
+    if let Ok(cache) = st.cache.lock()
+        && let Some(hit) = cache.get(&key) {
             return hit.clone();
         }
-    }
     let families = [fontdb::Family::Name(family)];
     let query = fontdb::Query {
         families: &families,
@@ -143,12 +142,11 @@ fn shape_text(text: &str, faces: &[FaceData], size: f32, tracking_em: f32) -> Sh
                 break;
             }
         }
-        if let Some(last) = segments.last_mut() {
-            if last.0 == chosen {
+        if let Some(last) = segments.last_mut()
+            && last.0 == chosen {
                 last.1.push(ch);
                 continue;
             }
-        }
         segments.push((chosen, ch.to_string()));
     }
 
@@ -190,7 +188,7 @@ fn layout_fitted(text: &str, role: FontRole, size: f32, tracking_em: f32, fit_wi
     let mut scale = 1.0f32;
     loop {
         let shaped = shape_text(text, &faces, size * scale, tracking_em);
-        let fits = fit_width.map_or(true, |fw| shaped.width <= fw + 0.5);
+        let fits = fit_width.is_none_or(|fw| shaped.width <= fw + 0.5);
         if fits || scale <= 0.80 {
             return (faces, shaped);
         }

@@ -154,12 +154,11 @@ impl PhotoSource {
             }
             decode_jpeg_into(&mut dec, bytes, &header, dst, pitch)?;
         }
-        if let ExportColor::GrayToSrgb(profile) = color {
-            if let Some(conv) = profile.srgb_converter()? {
+        if let ExportColor::GrayToSrgb(profile) = color
+            && let Some(conv) = profile.srgb_converter()? {
                 let row = dw as usize * 3;
                 dst.chunks_mut(pitch).take(dh as usize).for_each(|r| conv.convert(&mut r[..row]));
             }
-        }
         Ok(())
     }
 

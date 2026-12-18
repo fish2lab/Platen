@@ -438,7 +438,7 @@ fn malformed_inputs_return_err_not_panic() {
     let garbage_in = tmp.path.join("garbage.jpg");
     let garbage_out = tmp.path.join("garbage_out.jpg");
     std::fs::write(&garbage_in, b"this is definitely not a jpeg file").unwrap();
-    std::fs::write(&garbage_out, &[0u8; 128]).unwrap();
+    std::fs::write(&garbage_out, [0u8; 128]).unwrap();
 
     let opts = FrameOptions::default();
 

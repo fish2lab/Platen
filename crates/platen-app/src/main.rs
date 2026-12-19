@@ -1,7 +1,9 @@
 mod app;
+mod paths;
 mod settings;
 mod theme;
 mod viewer;
+mod widgets;
 
 use std::path::PathBuf;
 
@@ -21,6 +23,8 @@ gpui_kit::actions!(
         ToggleCaption,
         ExportCurrent,
         ExportAll,
+        CancelExport,
+        RevealExports,
         OpenFolder,
         OpenPhotos,
         OpenPaths,
@@ -38,21 +42,113 @@ gpui_kit::actions!(
     ]
 );
 
-fn main() {
-    let mut folder: Option<PathBuf> = None;
-    let mut export_dir: Option<PathBuf> = None;
-    let mut args = std::env::args().skip(1);
+struct LaunchArgs {
+    /// Photos / folders to open; `None` reopens the last session.
+    inputs: Option<Vec<PathBuf>>,
+    out: Option<PathBuf>,
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> LaunchArgs {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut out = None;
+    let mut args = args.peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--folder" | "-f" => folder = args.next().map(PathBuf::from),
-            "--out" | "-o" => export_dir = args.next().map(PathBuf::from),
-            other if !other.starts_with('-') && folder.is_none() => {
-                folder = Some(PathBuf::from(other))
-            }
-            _ => {}
+            "--folder" | "-f" => inputs.extend(args.next().map(PathBuf::from)),
+            "--out" | "-o" => out = args.next().map(PathBuf::from),
+            // macOS may append `-psn_…` when launched from Finder on older systems.
+            other if other.starts_with('-') => {}
+            other => inputs.push(PathBuf::from(other)),
         }
     }
-    let folder = folder.unwrap_or_else(default_folder);
+    LaunchArgs { inputs: (!inputs.is_empty()).then_some(inputs), out }
+}
+
+/// Bindings shared by every key context: commands that make sense even while
+/// typing in a field or viewing the original.
+const GLOBAL_CONTEXTS: [&str; 3] = ["Platen", "PlatenInput", "PlatenViewer"];
+
+fn key_bindings() -> Vec<KeyBinding> {
+    let mut bindings = vec![
+        // Main framing context.
+        KeyBinding::new("left", PrevPhoto, Some("Platen")),
+        KeyBinding::new("up", PrevPhoto, Some("Platen")),
+        KeyBinding::new("k", PrevPhoto, Some("Platen")),
+        KeyBinding::new("right", NextPhoto, Some("Platen")),
+        KeyBinding::new("down", NextPhoto, Some("Platen")),
+        KeyBinding::new("j", NextPhoto, Some("Platen")),
+        KeyBinding::new("1", SetPaper, Some("Platen")),
+        KeyBinding::new("2", SetRag, Some("Platen")),
+        KeyBinding::new("3", SetDarkroom, Some("Platen")),
+        KeyBinding::new("b", CycleStyle, Some("Platen")),
+        KeyBinding::new("h", ToggleHairline, Some("Platen")),
+        KeyBinding::new("c", ToggleCaption, Some("Platen")),
+        KeyBinding::new("tab", ToggleFocus, Some("Platen")),
+        KeyBinding::new("escape", ExitFocus, Some("Platen")),
+        KeyBinding::new("space", OpenViewer, Some("Platen")),
+        // Text input focused: single-letter shortcuts go to the field; Esc leaves it.
+        KeyBinding::new("escape", BlurInput, Some("PlatenInput")),
+        // Original-image viewer.
+        KeyBinding::new("escape", ViewerClose, Some("PlatenViewer")),
+        KeyBinding::new("z", ViewerClose, Some("PlatenViewer")),
+        KeyBinding::new("space", ViewerClose, Some("PlatenViewer")),
+        KeyBinding::new("left", PrevPhoto, Some("PlatenViewer")),
+        KeyBinding::new("k", PrevPhoto, Some("PlatenViewer")),
+        KeyBinding::new("right", NextPhoto, Some("PlatenViewer")),
+        KeyBinding::new("j", NextPhoto, Some("PlatenViewer")),
+        KeyBinding::new("0", ViewerFramed, Some("PlatenViewer")),
+        KeyBinding::new("1", ViewerZoom25, Some("PlatenViewer")),
+        KeyBinding::new("2", ViewerZoom50, Some("PlatenViewer")),
+        KeyBinding::new("3", ViewerZoom100, Some("PlatenViewer")),
+        KeyBinding::new("4", ViewerZoom200, Some("PlatenViewer")),
+    ];
+    for ctx in GLOBAL_CONTEXTS {
+        bindings.extend([
+            KeyBinding::new("cmd-e", ExportCurrent, Some(ctx)),
+            KeyBinding::new("cmd-shift-e", ExportAll, Some(ctx)),
+            KeyBinding::new("cmd-.", CancelExport, Some(ctx)),
+            KeyBinding::new("cmd-o", OpenPaths, Some(ctx)),
+            KeyBinding::new("cmd-shift-o", OpenFolder, Some(ctx)),
+            KeyBinding::new("cmd-q", QuitApp, Some(ctx)),
+        ]);
+    }
+    bindings
+}
+
+fn menus() -> Vec<Menu> {
+    vec![
+        Menu::new("Platen").items(vec![
+            MenuItem::action("打开照片或文件夹…", OpenPaths),
+            MenuItem::action("打开照片…", OpenPhotos),
+            MenuItem::action("打开文件夹…", OpenFolder),
+            MenuItem::separator(),
+            MenuItem::action("查看原图", OpenViewer),
+            MenuItem::separator(),
+            MenuItem::action("导出当前", ExportCurrent),
+            MenuItem::action("导出全部", ExportAll),
+            MenuItem::action("取消导出", CancelExport),
+            MenuItem::action("在访达中打开导出目录", RevealExports),
+            MenuItem::separator(),
+            MenuItem::action("退出 Platen", QuitApp),
+        ]),
+        Menu::new("显示").items(vec![
+            MenuItem::action("上一张", PrevPhoto),
+            MenuItem::action("下一张", NextPhoto),
+            MenuItem::separator(),
+            MenuItem::action("档案纸白", SetPaper),
+            MenuItem::action("棉浆暖白", SetRag),
+            MenuItem::action("暗房炭黑", SetDarkroom),
+            MenuItem::separator(),
+            MenuItem::action("切换版式", CycleStyle),
+            MenuItem::action("切换细线", ToggleHairline),
+            MenuItem::action("切换题注", ToggleCaption),
+            MenuItem::action("专注预览", ToggleFocus),
+        ]),
+    ]
+}
+
+fn main() {
+    let LaunchArgs { inputs, out } = parse_args(std::env::args().skip(1));
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -77,81 +173,14 @@ fn main() {
             }
             // Warm the system font database before the first optimistic mat.
             platen_core::typography::prewarm();
-            cx.bind_keys([
-                // Main framing context.
-                KeyBinding::new("left", PrevPhoto, Some("Platen")),
-                KeyBinding::new("k", PrevPhoto, Some("Platen")),
-                KeyBinding::new("right", NextPhoto, Some("Platen")),
-                KeyBinding::new("j", NextPhoto, Some("Platen")),
-                KeyBinding::new("1", SetPaper, Some("Platen")),
-                KeyBinding::new("2", SetRag, Some("Platen")),
-                KeyBinding::new("3", SetDarkroom, Some("Platen")),
-                KeyBinding::new("b", CycleStyle, Some("Platen")),
-                KeyBinding::new("h", ToggleHairline, Some("Platen")),
-                KeyBinding::new("c", ToggleCaption, Some("Platen")),
-                KeyBinding::new("tab", ToggleFocus, Some("Platen")),
-                KeyBinding::new("escape", ExitFocus, Some("Platen")),
-                KeyBinding::new("space", OpenViewer, Some("Platen")),
-                KeyBinding::new("cmd-e", ExportCurrent, Some("Platen")),
-                KeyBinding::new("cmd-shift-e", ExportAll, Some("Platen")),
-                KeyBinding::new("cmd-o", OpenPaths, Some("Platen")),
-                KeyBinding::new("cmd-shift-o", OpenFolder, Some("Platen")),
-                KeyBinding::new("cmd-q", QuitApp, Some("Platen")),
-                // Text input focused: disable single-letter shortcuts, keep Esc/commands.
-                KeyBinding::new("escape", BlurInput, Some("PlatenInput")),
-                KeyBinding::new("cmd-q", QuitApp, Some("PlatenInput")),
-                KeyBinding::new("cmd-o", OpenPaths, Some("PlatenInput")),
-                KeyBinding::new("cmd-e", ExportCurrent, Some("PlatenInput")),
-                KeyBinding::new("cmd-shift-e", ExportAll, Some("PlatenInput")),
-                // Original-image viewer.
-                KeyBinding::new("escape", ViewerClose, Some("PlatenViewer")),
-                KeyBinding::new("z", ViewerClose, Some("PlatenViewer")),
-                KeyBinding::new("space", ViewerClose, Some("PlatenViewer")),
-                KeyBinding::new("left", PrevPhoto, Some("PlatenViewer")),
-                KeyBinding::new("k", PrevPhoto, Some("PlatenViewer")),
-                KeyBinding::new("right", NextPhoto, Some("PlatenViewer")),
-                KeyBinding::new("j", NextPhoto, Some("PlatenViewer")),
-                KeyBinding::new("0", ViewerFramed, Some("PlatenViewer")),
-                KeyBinding::new("1", ViewerZoom25, Some("PlatenViewer")),
-                KeyBinding::new("2", ViewerZoom50, Some("PlatenViewer")),
-                KeyBinding::new("3", ViewerZoom100, Some("PlatenViewer")),
-                KeyBinding::new("4", ViewerZoom200, Some("PlatenViewer")),
-                KeyBinding::new("cmd-q", QuitApp, Some("PlatenViewer")),
-                KeyBinding::new("cmd-o", OpenPaths, Some("PlatenViewer")),
-                KeyBinding::new("cmd-e", ExportCurrent, Some("PlatenViewer")),
-                KeyBinding::new("cmd-shift-e", ExportAll, Some("PlatenViewer")),
-            ]);
-            cx.set_menus(vec![
-                Menu::new("Platen").items(vec![
-                    MenuItem::action("打开照片或文件夹…", OpenPaths),
-                    MenuItem::action("打开照片…", OpenPhotos),
-                    MenuItem::action("打开文件夹…", OpenFolder),
-                    MenuItem::separator(),
-                    MenuItem::action("查看原图", OpenViewer),
-                    MenuItem::separator(),
-                    MenuItem::action("导出当前", ExportCurrent),
-                    MenuItem::action("导出全部", ExportAll),
-                    MenuItem::separator(),
-                    MenuItem::action("退出 Platen", QuitApp),
-                ]),
-                Menu::new("显示").items(vec![
-                    MenuItem::action("上一张", PrevPhoto),
-                    MenuItem::action("下一张", NextPhoto),
-                    MenuItem::separator(),
-                    MenuItem::action("档案纸白", SetPaper),
-                    MenuItem::action("棉浆暖白", SetRag),
-                    MenuItem::action("暗房炭黑", SetDarkroom),
-                    MenuItem::separator(),
-                    MenuItem::action("切换版式", CycleStyle),
-                    MenuItem::action("切换细线", ToggleHairline),
-                    MenuItem::action("切换题注", ToggleCaption),
-                    MenuItem::action("专注预览", ToggleFocus),
-                ]),
-            ]);
+            cx.bind_keys(key_bindings());
+            cx.set_menus(menus());
 
             let bounds = Bounds::centered(None, size(px(1480.), px(920.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Filmstrip + inspector + a usable canvas.
+                window_min_size: Some(size(px(980.), px(640.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Platen".into()),
                     appears_transparent: true,
@@ -160,29 +189,48 @@ fn main() {
                 app_owns_titlebar_drag: true,
                 ..Default::default()
             };
-            let cli_out = export_dir.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
-                let folder = folder.clone();
-                let cli_out = cli_out.clone();
-                cx.new(|cx| PlatenApp::new(folder, cli_out, window, cx))
+                let (inputs, out) = (inputs.clone(), out.clone());
+                cx.new(|cx| PlatenApp::new(inputs, out, window, cx))
             })
             .detach_and_log_err(cx);
         });
 }
 
-/// Folder to open when none is given: `./test` during development, the
-/// user's Pictures folder when launched from Finder (whose working directory
-/// is `/`), otherwise the working directory.
-fn default_folder() -> PathBuf {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let dev = cwd.join("test");
-    if dev.is_dir() {
-        return dev;
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui_kit's glob re-exports its own `test` attribute.
+    use super::{key_bindings, parse_args, LaunchArgs, GLOBAL_CONTEXTS};
+    use std::path::PathBuf;
+
+    fn args(list: &[&str]) -> LaunchArgs {
+        parse_args(list.iter().map(|s| s.to_string()))
     }
-    if cwd.parent().is_none()
-        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let pictures = home.join("Pictures");
-            return if pictures.is_dir() { pictures } else { home };
+
+    #[test]
+    fn launch_args_accept_flags_and_several_positionals() {
+        let a = args(&["--folder", "/p", "a.jpg", "-o", "/out", "b.jpg", "-psn_0_1"]);
+        assert_eq!(a.inputs, Some(vec![PathBuf::from("/p"), PathBuf::from("a.jpg"), PathBuf::from("b.jpg")]));
+        assert_eq!(a.out, Some(PathBuf::from("/out")));
+        let none = args(&[]);
+        assert!(none.inputs.is_none() && none.out.is_none());
+    }
+
+    #[test]
+    fn global_commands_are_bound_in_every_context() {
+        let bindings = key_bindings();
+        for ctx in GLOBAL_CONTEXTS {
+            for key in ["cmd-e", "cmd-shift-e", "cmd-.", "cmd-o", "cmd-shift-o", "cmd-q"] {
+                let count = bindings
+                    .iter()
+                    .filter(|b| {
+                        let keys: Vec<String> = b.keystrokes().iter().map(|k| k.unparse(gpui_kit::OperatingSystem::Mac)).collect();
+                        keys.join(" ") == key
+                            && b.predicate().is_some_and(|p| p.to_string() == ctx)
+                    })
+                    .count();
+                assert_eq!(count, 1, "{key} in {ctx}");
+            }
         }
-    cwd
+    }
 }

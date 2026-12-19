@@ -217,3 +217,28 @@ fn batch_collision_numbering_is_sequential() {
     let uniq: HashSet<_> = jobs.iter().map(|j| &j.output).collect();
     assert_eq!(uniq.len(), 4);
 }
+
+#[test]
+fn cancelled_batch_skips_unstarted_jobs_and_writes_nothing() {
+    use platen_core::batch::{plan_jobs, run_batch_cancellable};
+    use std::sync::atomic::AtomicBool;
+    let dir = TempDir::new("platen-cancel");
+    let mut specs = Vec::new();
+    for i in 0..3 {
+        let path = dir.path.join(format!("p{i}.jpg"));
+        let rgb = RgbImage::from_pixels(48, 32, gradient(48, 32)).unwrap();
+        std::fs::write(&path, encode_jpeg(&rgb.pixels, 48, 32, 90, Subsamp::None).unwrap()).unwrap();
+        specs.push((path, FrameOptions::default().with_plate(i + 1)));
+    }
+    let out = dir.path.join("out");
+    let flag = AtomicBool::new(true);
+    let summary = run_batch_cancellable(plan_jobs(&specs, &out), 90, 2, None::<fn(platen_core::BatchProgress)>, Some(&flag)).unwrap();
+    assert_eq!((summary.total, summary.succeeded, summary.failed, summary.cancelled), (3, 0, 0, 3));
+    let written = std::fs::read_dir(&out).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(written, 0, "a cancelled batch must not write outputs");
+
+    // Not cancelled: every job runs and the count stays zero.
+    flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    let summary = run_batch_cancellable(plan_jobs(&specs, &out), 90, 2, None::<fn(platen_core::BatchProgress)>, Some(&flag)).unwrap();
+    assert_eq!((summary.succeeded, summary.cancelled), (3, 0));
+}

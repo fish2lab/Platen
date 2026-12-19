@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -38,6 +38,9 @@ pub struct BatchSummary {
     pub total: usize,
     pub succeeded: usize,
     pub failed: usize,
+    /// Jobs skipped because the batch was cancelled before they started.
+    #[serde(default)]
+    pub cancelled: usize,
     pub workers: usize,
     pub wall_ms: f64,
     pub peak_rss_mb: f64,
@@ -93,6 +96,17 @@ pub fn run_batch<F>(jobs: Vec<BatchJob>, quality: u8, threads: usize, progress: 
 where
     F: Fn(BatchProgress) + Sync,
 {
+    run_batch_cancellable(jobs, quality, threads, progress, None)
+}
+
+/// [`run_batch`] with a cancel flag. Jobs that have not started when the flag
+/// is raised are skipped and counted in [`BatchSummary::cancelled`]; jobs
+/// already rendering finish normally (each output is written atomically, so
+/// nothing is left half-written).
+pub fn run_batch_cancellable<F>(jobs: Vec<BatchJob>, quality: u8, threads: usize, progress: Option<F>, cancel: Option<&AtomicBool>) -> Result<BatchSummary>
+where
+    F: Fn(BatchProgress) + Sync,
+{
     let t0 = Instant::now();
     let total = jobs.len();
     let workers = threads.max(1).min(total.max(1));
@@ -101,27 +115,32 @@ where
     }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).thread_name(|i| format!("platen-export-{i}")).build().map_err(|e| crate::error::Error::InvalidInput(format!("thread pool: {e}")))?;
     let done = AtomicUsize::new(0);
-    let results: Vec<(usize, BatchJob, Result<RenderReport>)> = pool.install(|| {
+    let results: Vec<(usize, BatchJob, Option<Result<RenderReport>>)> = pool.install(|| {
         jobs.into_par_iter().enumerate().map(|(ix, job)| {
+            if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return (ix, job, None);
+            }
             let label = job.input.file_name().and_then(|s| s.to_str()).unwrap_or("photo").to_string();
             let res = render_file(&job.input, &job.output, &job.options, quality);
             let n = done.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some(cb) = &progress {
                 cb(BatchProgress { done: n, total, label, ok: res.is_ok(), elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0 });
             }
-            (ix, job, res)
+            (ix, job, Some(res))
         }).collect()
     });
     let mut outputs = Vec::new();
     let mut errors = Vec::new();
     let mut output_bytes = 0u64;
+    let mut cancelled = 0usize;
     for (_, job, res) in results {
         match res {
-            Ok(r) => {
+            None => cancelled += 1,
+            Some(Ok(r)) => {
                 output_bytes += r.output_bytes;
                 outputs.push(r);
             }
-            Err(e) => errors.push(BatchFailure { input: job.input.display().to_string(), output: job.output.display().to_string(), error: e.to_string() }),
+            Some(Err(e)) => errors.push(BatchFailure { input: job.input.display().to_string(), output: job.output.display().to_string(), error: e.to_string() }),
         }
     }
     let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -129,6 +148,7 @@ where
         total,
         succeeded: outputs.len(),
         failed: errors.len(),
+        cancelled,
         workers,
         wall_ms,
         peak_rss_mb: peak_rss_mb(),

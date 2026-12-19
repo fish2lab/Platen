@@ -6,7 +6,10 @@
 
 pub const SHELL: u32 = 0x121211;
 pub const CANVAS: u32 = 0x0A0A09;
+/// Canvas while files are dragged over it.
+pub const CANVAS_DROP: u32 = 0x15140F;
 pub const RAISED: u32 = 0x1A1917;
+pub const RAISED_STRONG: u32 = 0x24221E;
 pub const ROW_HOVER: u32 = 0x171614;
 pub const TILE: u32 = 0x171614;
 pub const LINE: u32 = 0x23221F;

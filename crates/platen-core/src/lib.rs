@@ -12,7 +12,7 @@ pub mod source;
 pub mod typography;
 pub mod verify;
 
-pub use batch::{plan_jobs, run_batch, variant_specs, BatchFailure, BatchJob, BatchProgress, BatchSummary};
+pub use batch::{plan_jobs, run_batch, run_batch_cancellable, variant_specs, BatchFailure, BatchJob, BatchProgress, BatchSummary};
 pub use error::{Error, Result};
 pub use exif_meta::PhotoMetadata;
 pub use icc::IccProfile;

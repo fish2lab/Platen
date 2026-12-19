@@ -84,6 +84,15 @@ pub struct ViewerState {
     pub error: Option<String>,
 }
 
+impl ViewerState {
+    pub fn reset_pan(&mut self) {
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.dragging = false;
+        self.drag_last = None;
+    }
+}
+
 /// Stage (viewport area below the toolbar and above the hint strip).
 pub fn stage_size(viewport_w: f32, viewport_h: f32) -> (f32, f32) {
     (viewport_w.max(1.0), (viewport_h - VIEWER_BAR_H - VIEWER_HINT_H).max(120.0))

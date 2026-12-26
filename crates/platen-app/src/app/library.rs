@@ -1,74 +1,88 @@
 //! Opening photos, filmstrip thumbnails, selection and per-photo titles.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use gpui_kit::*;
 use platen_core::{render_thumbnail, Error as CoreError, PhotoSource};
 
 use super::{PhotoEntry, PlatenApp, ToastKind};
-use crate::paths::{display_path, expand_paths, file_name};
+use crate::paths::{display_path, expand_paths, file_name, Expanded};
 use crate::widgets::render_image_from_rgb;
 
 /// Concurrent filmstrip decodes. Each reads a whole JPEG (≈60 MB for 100 MP),
 /// so a fixed pool keeps a 300-photo folder from fanning out across every
 /// executor thread at once.
 const THUMB_WORKERS: usize = 4;
+/// Photos whose headers are read per background step; the filmstrip grows by
+/// this many at a time.
+const SCAN_CHUNK: usize = 16;
 
 impl PlatenApp {
-    /// Replace the filmstrip with the photos found in `inputs`. Failures keep
-    /// the current photos and explain why in a toast (or in the empty canvas
+    /// Replace the filmstrip with the photos found in `inputs`. Listing and
+    /// header reads run in the background; photos appear in order as they are
+    /// read. The current photos stay until the first readable one arrives, so
+    /// failures keep them and explain why in a toast (or in the empty canvas
     /// when nothing is loaded yet).
     pub(super) fn load_paths(&mut self, inputs: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let expanded = match expand_paths(&inputs) {
-            Ok(found) => found,
-            Err(err) => return self.report_load_error(err, None, cx),
-        };
-        if expanded.photos.is_empty() {
-            let msg = format!("{} 里没有 JPEG 照片", display_path(&expanded.base));
-            return self.report_load_error(msg, Some(expanded.base), cx);
-        }
-        let mut entries = Vec::new();
-        let mut skipped: Vec<(String, String)> = Vec::new();
-        for path in expanded.photos {
-            // `export_color` only inspects the header: CMYK, >8-bit and
-            // unsupported ICC spaces are refused here rather than failing later
-            // as a blank thumbnail and an export error.
-            match PhotoSource::from_path(&path).and_then(|src| src.export_color().map(|_| src)) {
-                Ok(src) => {
-                    let icc_desc = src
-                        .icc
-                        .as_ref()
-                        .map(|i| i.description().to_string())
-                        .filter(|s| !s.trim().is_empty());
-                    entries.push(PhotoEntry {
-                        file_name: file_name(&path),
-                        title: self.settings.title_for(&path),
-                        meta: src.metadata,
-                        icc_desc,
-                        has_icc: src.icc.is_some(),
-                        thumb: None,
-                        thumb_rgb: None,
-                        path,
-                    });
+        self.open_seq += 1;
+        let seq = self.open_seq;
+        cx.spawn_in(window, async move |this, cx| {
+            let (inputs, expanded) = cx
+                .background_spawn(async move {
+                    let expanded = expand_paths(&inputs);
+                    (inputs, expanded)
+                })
+                .await;
+            let Expanded { photos, base } = match expanded {
+                Ok(found) => found,
+                Err(err) => {
+                    let _ = this.update(cx, |app, cx| app.report_load_error(seq, err, None, cx));
+                    return;
                 }
-                Err(err) => skipped.push((file_name(&path), load_reason(&err))),
+            };
+            let mut skipped: Vec<(String, String)> = Vec::new();
+            for chunk in photos.chunks(SCAN_CHUNK) {
+                let chunk = chunk.to_vec();
+                let (entries, refused) = cx.background_spawn(async move { read_entries(chunk) }).await;
+                skipped.extend(refused);
+                let current = this
+                    .update_in(cx, |app, window, cx| {
+                        // A later open already replaced the photos.
+                        if app.folder_seq > seq {
+                            return false;
+                        }
+                        if !entries.is_empty() {
+                            if app.folder_seq < seq {
+                                app.begin_folder(seq, base.clone(), &inputs);
+                            }
+                            app.append_entries(entries, window, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !current {
+                    return;
+                }
             }
-        }
-        if entries.is_empty() {
-            let reason = skipped.first().map(|(name, err)| format!("（{name}：{err}）")).unwrap_or_default();
-            let msg = format!("{} 里没有可读取的 JPEG 照片{reason}", display_path(&expanded.base));
-            return self.report_load_error(msg, Some(expanded.base), cx);
-        }
+            let _ = this.update(cx, |app, cx| app.finish_scan(seq, base, &skipped, cx));
+        })
+        .detach();
+    }
 
+    /// Switch to the folder of open request `seq`, dropping everything that
+    /// belongs to the outgoing photos.
+    fn begin_folder(&mut self, seq: u64, base: PathBuf, inputs: &[PathBuf]) {
         // Commit titles typed for the outgoing photos before they are replaced.
         self.persist();
         self.close_viewer_state();
-        self.folder_seq += 1;
+        self.folder_seq = seq;
+        self.scanning = true;
         self.bump_preview_seq();
-        self.folder = expanded.base;
-        self.photos = entries;
+        self.folder = base;
+        self.photos.clear();
+        self.thumb_next = 0;
+        self.thumb_workers = 0;
         self.selected = 0;
         self.preview = None;
         self.optimistic = None;
@@ -78,20 +92,49 @@ impl PlatenApp {
         self.strip_scroll = ScrollHandle::new();
         self.folder_error = None;
         // Absolute, so a later launch from another directory finds them.
-        self.settings.recent_inputs =
+        let mut next = self.settings.clone();
+        next.recent_inputs =
             inputs.iter().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())).collect();
-        self.persist();
-        self.sync_title_input(window, cx);
+        self.save_settings(next);
+    }
+
+    /// Append the next photos in filmstrip order. Existing indices (and with
+    /// them plate numbers and the selection) never shift.
+    fn append_entries(&mut self, mut entries: Vec<PhotoEntry>, window: &mut Window, cx: &mut Context<Self>) {
+        for entry in &mut entries {
+            entry.title = self.settings.title_for(&entry.path);
+        }
+        let first = self.photos.is_empty();
+        self.photos.append(&mut entries);
+        if first {
+            self.sync_title_input(window, cx);
+            self.request_preview(cx);
+        }
+        self.spawn_thumbnails(cx);
+        cx.notify();
+    }
+
+    fn finish_scan(&mut self, seq: u64, base: PathBuf, skipped: &[(String, String)], cx: &mut Context<Self>) {
+        if self.folder_seq != seq {
+            let base_label = display_path(&base);
+            let msg = match skipped.first() {
+                Some((name, err)) => format!("{base_label} 里没有可读取的 JPEG 照片（{name}：{err}）"),
+                None => format!("{base_label} 里没有 JPEG 照片"),
+            };
+            return self.report_load_error(seq, msg, Some(base), cx);
+        }
+        self.scanning = false;
         if let Some((name, err)) = skipped.first() {
             let more = if skipped.len() > 1 { format!(" 等 {} 张", skipped.len()) } else { String::new() };
             self.toast(format!("已跳过 {name}{more}：{err}"), ToastKind::Error, cx);
         }
-        self.spawn_thumbnails(cx);
-        self.request_preview(cx);
         cx.notify();
     }
 
-    fn report_load_error(&mut self, msg: String, base: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn report_load_error(&mut self, seq: u64, msg: String, base: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.folder_seq > seq {
+            return; // superseded by a later open
+        }
         if self.photos.is_empty() {
             if let Some(base) = base {
                 self.folder = base;
@@ -148,48 +191,55 @@ impl PlatenApp {
         self.pick_paths(false, true, false, "选择照片文件夹", cx);
     }
 
-    fn spawn_thumbnails(&self, cx: &mut Context<Self>) {
+    /// Top the thumbnail pool up to [`THUMB_WORKERS`]. Workers claim photos in
+    /// filmstrip order and exit when they catch up with the header scan.
+    fn spawn_thumbnails(&mut self, cx: &mut Context<Self>) {
         let folder_seq = self.folder_seq;
-        let paths: Arc<Vec<PathBuf>> = Arc::new(self.photos.iter().map(|e| e.path.clone()).collect());
-        let next = Arc::new(AtomicUsize::new(0));
-        for _ in 0..THUMB_WORKERS.min(paths.len()) {
-            let (paths, next) = (paths.clone(), next.clone());
-            cx.spawn(async move |this, cx| loop {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = paths.get(idx).cloned() else { break };
-                let current = this.update(cx, |app, _| app.folder_seq == folder_seq).unwrap_or(false);
-                if !current {
-                    break;
+        while self.thumb_workers < THUMB_WORKERS {
+            self.thumb_workers += 1;
+            cx.spawn(async move |this, cx| {
+                while let Ok(Some((idx, path))) = this.update(cx, |app, _| app.claim_thumbnail(folder_seq)) {
+                    let thumb = cx
+                        .background_spawn(async move {
+                            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                            let source = PhotoSource::from_bytes(&path, &bytes).map_err(|e| e.to_string())?;
+                            render_thumbnail(&bytes, source.icc.as_ref(), source.metadata.orientation)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await;
+                    let Some(thumb_rgb) = thumb.ok().map(Arc::new) else { continue };
+                    let Some(image) = render_image_from_rgb(&thumb_rgb) else { continue };
+                    let _ = this.update(cx, |app, cx| {
+                        if app.folder_seq != folder_seq {
+                            return;
+                        }
+                        let entry = &mut app.photos[idx];
+                        entry.thumb = Some(image);
+                        entry.thumb_rgb = Some(thumb_rgb);
+                        // A thumbnail beats the mat-only placeholder for the first paint.
+                        if app.selected == idx && app.cached_base(&app.photos[idx].path).is_none() {
+                            app.refresh_optimistic(true);
+                        }
+                        cx.notify();
+                    });
                 }
-                let task_path = path.clone();
-                let thumb = cx
-                    .background_spawn(async move {
-                        let bytes = std::fs::read(&task_path).map_err(|e| e.to_string())?;
-                        let source = PhotoSource::from_bytes(&task_path, &bytes).map_err(|e| e.to_string())?;
-                        render_thumbnail(&bytes, source.icc.as_ref(), source.metadata.orientation)
-                            .map_err(|e| e.to_string())
-                    })
-                    .await;
-                let Some(thumb_rgb) = thumb.ok().map(Arc::new) else { continue };
-                let Some(image) = render_image_from_rgb(&thumb_rgb) else { continue };
-                let _ = this.update(cx, |app, cx| {
-                    if app.folder_seq != folder_seq {
-                        return;
-                    }
-                    let Some(entry) = app.photos.get_mut(idx).filter(|e| e.path == path) else {
-                        return;
-                    };
-                    entry.thumb = Some(image);
-                    entry.thumb_rgb = Some(thumb_rgb);
-                    // A thumbnail beats the mat-only placeholder for the first paint.
-                    if app.selected == idx && !app.base_cache.iter().any(|(p, _)| p == &path) {
-                        app.refresh_optimistic(true);
-                    }
-                    cx.notify();
-                });
             })
             .detach();
         }
+    }
+
+    /// Next photo without a thumbnail, or `None` to retire the calling worker.
+    fn claim_thumbnail(&mut self, folder_seq: u64) -> Option<(usize, PathBuf)> {
+        if self.folder_seq != folder_seq {
+            return None; // the counters already belong to another folder
+        }
+        let idx = self.thumb_next;
+        let Some(entry) = self.photos.get(idx) else {
+            self.thumb_workers -= 1;
+            return None;
+        };
+        self.thumb_next += 1;
+        Some((idx, entry.path.clone()))
     }
 
     pub(super) fn select_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -228,6 +278,39 @@ impl PlatenApp {
             self.title_input.update(cx, |state, cx| state.set_value(title, window, cx));
         }
     }
+}
+
+/// Read photo headers in order, separating files Platen cannot export from
+/// the rest as `(file name, reason)`. Runs off the UI thread.
+fn read_entries(paths: Vec<PathBuf>) -> (Vec<PhotoEntry>, Vec<(String, String)>) {
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut refused = Vec::new();
+    for path in paths {
+        // `export_color` only inspects the header: CMYK, >8-bit and
+        // unsupported ICC spaces are refused here rather than failing later
+        // as a blank thumbnail and an export error.
+        match PhotoSource::from_path(&path).and_then(|src| src.export_color().map(|_| src)) {
+            Ok(src) => {
+                let icc_desc = src
+                    .icc
+                    .as_ref()
+                    .map(|i| i.description().to_string())
+                    .filter(|s| !s.trim().is_empty());
+                entries.push(PhotoEntry {
+                    file_name: file_name(&path),
+                    title: String::new(),
+                    meta: src.metadata,
+                    icc_desc,
+                    has_icc: src.icc.is_some(),
+                    thumb: None,
+                    thumb_rgb: None,
+                    path,
+                });
+            }
+            Err(err) => refused.push((file_name(&path), load_reason(&err))),
+        }
+    }
+    (entries, refused)
 }
 
 /// Short reason a photo could not be opened (the path is already shown).

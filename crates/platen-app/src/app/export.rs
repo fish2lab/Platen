@@ -218,6 +218,10 @@ impl PlatenApp {
         if !self.can_start_export(cx) {
             return;
         }
+        if self.scanning {
+            // `photos` is still a prefix: "all" would silently miss the rest.
+            return self.toast("仍在读取照片，请稍候…", ToastKind::Info, cx);
+        }
         let out_dir = self.export_dir();
         // Same collision rules as the CLI: `A.jpg` + `A.jpeg` would otherwise
         // map to one output file and two workers would write it concurrently.

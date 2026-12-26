@@ -7,6 +7,7 @@ use gpui_kit::*;
 use platen_core::build_layout;
 
 use super::{PlatenApp, ToastKind, STATUS_H, STRIP_W, TITLEBAR_H};
+use crate::paths::display_path;
 use crate::theme;
 use crate::widgets::{canvas_note, caps, drag_window, screen_button, serif, text, vsep, ButtonKind};
 
@@ -285,7 +286,8 @@ impl PlatenApp {
         } else if let Some(err) = &self.folder_error {
             self.render_empty_state("尚未装入底片", err, cx)
         } else if self.photos.is_empty() {
-            self.render_empty_state("装入照片", "打开一张或多张 JPEG，或整个文件夹。", cx)
+            // No photos and no error: the first open is still reading headers.
+            canvas_note("正在装片", &display_path(&self.folder), theme::INK_SOFT, theme::FAINT)
         } else if let Some(err) = &self.preview_error {
             canvas_note("无法显影", err, theme::INK_SOFT, theme::FAINT)
         } else {

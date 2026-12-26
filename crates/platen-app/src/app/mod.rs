@@ -119,8 +119,16 @@ pub struct PlatenApp {
     /// Bumped each time a final preview arrives so its fade-in animation restarts.
     preview_fade_seq: u64,
     base_cache: VecDeque<(PathBuf, Arc<RgbImage>)>,
-    /// Bumped on every successful open; stale thumbnail/preview results are dropped.
+    /// Bumped on every open request.
+    open_seq: u64,
+    /// The open request whose photos are shown; stale thumbnail/preview results
+    /// and header scans of earlier requests are dropped.
     folder_seq: u64,
+    /// The shown folder's headers are still being read, so `photos` is a prefix.
+    scanning: bool,
+    /// Next photo to thumbnail and workers alive, both for the shown folder.
+    thumb_next: usize,
+    thumb_workers: usize,
 
     // Export.
     export_state: ExportState,
@@ -204,7 +212,11 @@ impl PlatenApp {
             preview_error: None,
             preview_fade_seq: 0,
             base_cache: VecDeque::new(),
+            open_seq: 0,
             folder_seq: 0,
+            scanning: false,
+            thumb_next: 0,
+            thumb_workers: 0,
             export_state: ExportState::Idle,
             export_inflight: Arc::new(AtomicBool::new(false)),
             toast: None,
@@ -261,6 +273,11 @@ impl PlatenApp {
         for entry in &self.photos {
             next.set_title(&entry.path, &entry.title);
         }
+        self.save_settings(next);
+    }
+
+    /// Adopt `next` and write it to disk if it differs from the current settings.
+    fn save_settings(&mut self, next: AppSettings) {
         if next == self.settings {
             return;
         }

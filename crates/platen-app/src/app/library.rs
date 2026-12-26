@@ -79,6 +79,7 @@ impl PlatenApp {
         self.folder_seq = seq;
         self.scanning = true;
         self.bump_preview_seq();
+        self.reset_lightbox();
         self.folder = base;
         self.photos.clear();
         self.thumb_next = 0;
@@ -124,6 +125,7 @@ impl PlatenApp {
             return self.report_load_error(seq, msg, Some(base), cx);
         }
         self.scanning = false;
+        self.request_lightbox(cx);
         if let Some((name, err)) = skipped.first() {
             let more = if skipped.len() > 1 { format!(" 等 {} 张", skipped.len()) } else { String::new() };
             self.toast(format!("已跳过 {name}{more}：{err}"), ToastKind::Error, cx);
@@ -299,6 +301,7 @@ fn read_entries(paths: Vec<PathBuf>) -> (Vec<PhotoEntry>, Vec<(String, String)>)
                 entries.push(PhotoEntry {
                     file_name: file_name(&path),
                     title: String::new(),
+                    format: None,
                     meta: src.metadata,
                     icc_desc,
                     has_icc: src.icc.is_some(),

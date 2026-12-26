@@ -4,6 +4,7 @@
 //! - `library`: opening photos, thumbnails, selection, per-photo titles
 //! - `preview`: optimistic first paint and the 2000 px preview pipeline
 //! - `export`: export directory, single / batch export, cancel and reveal
+//! - `lightbox`: every photo on one light table, at one physical scale
 //! - `viewer_mode`: the original-pixel viewer
 //! - `chrome`: title bar, filmstrip, canvas, status bar and toasts
 //! - `inspector`: the right-hand settings panel
@@ -12,6 +13,7 @@ mod chrome;
 mod export;
 mod inspector;
 mod library;
+mod lightbox;
 mod preview;
 mod viewer_mode;
 
@@ -24,7 +26,7 @@ use std::time::Duration;
 use gpui_kit::component::input::{Escape as InputEscape, InputEvent, InputState};
 use gpui_kit::*;
 use platen_core::{
-    FrameOptions, FrameStyle, MatSurface, PhotoMetadata, RgbImage, Signature, SignaturePlatform, SignatureTone,
+    FilmFormat, FrameOptions, FrameStyle, MatSurface, PhotoMetadata, RgbImage, Signature, SignaturePlatform, SignatureTone,
 };
 
 use crate::settings::{AppSettings, FramePrefs, MAX_HANDLE_CHARS, MAX_TITLE_CHARS};
@@ -33,10 +35,11 @@ use crate::viewer::{ViewerState, ViewerZoom};
 use crate::{
     BlurInput, CancelExport, CycleStyle, ExitFocus, ExportAll, ExportCurrent, NextPhoto, OpenFolder, OpenPaths,
     OpenPhotos, OpenViewer, PrevPhoto, QuitApp, RevealExports, SetDarkroom, SetPaper, SetRag, ToggleCaption,
-    ToggleFocus, ToggleHairline, ViewerClose, ViewerFramed, ViewerZoom100, ViewerZoom200, ViewerZoom25, ViewerZoom50,
+    ToggleFocus, ToggleHairline, ToggleLightbox, ViewerClose, ViewerFramed, ViewerZoom100, ViewerZoom200, ViewerZoom25, ViewerZoom50,
 };
 
 use export::{ExportState, ExportTarget};
+use lightbox::LightboxState;
 
 const TITLEBAR_H: f32 = 50.0;
 const STATUS_H: f32 = 30.0;
@@ -57,6 +60,8 @@ struct PhotoEntry {
     thumb_rgb: Option<Arc<RgbImage>>,
     /// Work title for this photo only (empty = none).
     title: String,
+    /// Film chosen for the light table (none = by shape).
+    format: Option<FilmFormat>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -142,6 +147,11 @@ pub struct PlatenApp {
     /// Shown in the empty canvas when nothing could be opened.
     folder_error: Option<String>,
 
+    /// Present while the light table replaces the framed preview.
+    lightbox: Option<LightboxState>,
+    lightbox_seq: u64,
+    lightbox_latest: Arc<AtomicU64>,
+
     viewer: Option<ViewerState>,
     viewer_seq: u64,
     viewer_latest: Arc<AtomicU64>,
@@ -222,6 +232,9 @@ impl PlatenApp {
             toast: None,
             toast_seq: 0,
             folder_error: None,
+            lightbox: None,
+            lightbox_seq: 0,
+            lightbox_latest: Arc::new(AtomicU64::new(0)),
             viewer: None,
             viewer_seq: 0,
             viewer_latest: Arc::new(AtomicU64::new(0)),
@@ -469,6 +482,8 @@ impl Render for PlatenApp {
             "PlatenViewer"
         } else if self.input_focused(window, cx) {
             "PlatenInput"
+        } else if self.lightbox.is_some() {
+            "PlatenLightbox"
         } else {
             "Platen"
         };
@@ -535,6 +550,7 @@ impl Render for PlatenApp {
             .on_action(cx.listener(|this, _: &CycleStyle, _, cx| this.cycle_style(cx)))
             .on_action(cx.listener(|this, _: &ToggleHairline, _, cx| this.toggle_hairline(cx)))
             .on_action(cx.listener(|this, _: &ToggleCaption, _, cx| this.toggle_caption(cx)))
+            .on_action(cx.listener(|this, _: &ToggleLightbox, _, cx| this.toggle_lightbox(cx)))
             .on_action(cx.listener(|this, _: &ToggleFocus, _, cx| this.toggle_focus(cx)))
             .on_action(cx.listener(|this, _: &ExitFocus, _, cx| {
                 if this.toast.is_some() && !this.focus_mode {

@@ -10,6 +10,7 @@ use platen_core::preview::{display_image_from_bytes, render_preview, render_thum
 use platen_core::render::{render_file, write_atomic};
 use platen_core::source::{list_photos, natural_cmp, PhotoSource};
 use platen_core::verify::verify_export;
+use platen_core::{render_lightbox, verify_lightbox, FilmFormat, LIGHTBOX_EXPORT_WIDTH};
 use platen_core::{FrameOptions, FrameStyle, MatSurface, Signature, SignaturePlatform, SignatureTone};
 use rayon::prelude::*;
 use serde_json::json;
@@ -198,6 +199,29 @@ enum Command {
         #[command(flatten)]
         content: ContentArgs,
     },
+    /// Lay many photos on one light table, each on its film format, all at one
+    /// scale in millimetres.
+    Lightbox {
+        inputs: Vec<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Film for one photo, e.g. `cat.jpg=4x5` (135, 645, 66, 67, 69, 4x5);
+        /// repeatable. Other photos get the format of their shape.
+        #[arg(long = "format", value_name = "FILE=FORMAT")]
+        formats: Vec<String>,
+        /// Shape of the table.
+        #[arg(long, default_value = "16:9", value_parser = parse_aspect)]
+        aspect: f32,
+        #[arg(long, default_value_t = LIGHTBOX_EXPORT_WIDTH, value_parser = clap::value_parser!(u32).range(640..=32768))]
+        width: u32,
+        #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u8).range(1..=100))]
+        quality: u8,
+        /// Read the result back and compare every picture with its source.
+        #[arg(long)]
+        verify: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Measure import, preview, single 100MP export and batch export performance.
     Bench {
         dir: PathBuf,
@@ -246,6 +270,55 @@ fn expand_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
         natural_cmp(&an, &bn).then_with(|| a.cmp(b))
     });
     Ok(files)
+}
+
+fn parse_aspect(s: &str) -> std::result::Result<f32, String> {
+    let sides = s.split_once(':').and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)));
+    match sides {
+        Some((w, h)) if (0.2..=5.0).contains(&(w / h)) => Ok(w / h),
+        _ => Err("expected W:H between 1:5 and 5:1, e.g. 16:9".into()),
+    }
+}
+
+/// Pair every photo with the format asked for it by file name.
+fn assign_formats(files: Vec<PathBuf>, asked: &[String]) -> Result<Vec<(PathBuf, Option<FilmFormat>)>> {
+    let mut photos: Vec<_> = files.into_iter().map(|f| (f, None)).collect();
+    for spec in asked {
+        let (name, slug) = spec.rsplit_once('=').with_context(|| format!("--format {spec}: expected FILE=FORMAT"))?;
+        let format = FilmFormat::from_slug(slug).with_context(|| format!("unknown film format '{slug}' (expected 135, 645, 66, 67, 69 or 4x5)"))?;
+        let mut found = false;
+        for (path, slot) in &mut photos {
+            if path.as_path() == Path::new(name) || path.file_name().is_some_and(|f| f == name) {
+                *slot = Some(format);
+                found = true;
+            }
+        }
+        if !found {
+            bail!("--format {spec}: no input is called {name}");
+        }
+    }
+    Ok(photos)
+}
+
+fn cmd_lightbox(photos: &[(PathBuf, Option<FilmFormat>)], output: &Path, aspect: f32, width: u32, quality: u8, verify: bool, as_json: bool) -> Result<()> {
+    let report = render_lightbox(photos, output, aspect, width, quality)?;
+    let checks = if verify { verify_lightbox(&report)? } else { Vec::new() };
+    let ok = checks.iter().all(|c| c.ok);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({ "report": report, "checks": checks, "ok": ok }))?);
+    } else {
+        println!(
+            "lightbox: {} photos -> {} · {}×{} · {:.2} px/mm · {:.1} MB · {:.2} s",
+            report.frames.len(), report.output, report.width, report.height, report.px_per_mm, report.output_bytes as f64 / 1_048_576.0, report.total_ms / 1000.0
+        );
+        for c in &checks {
+            println!("  [{}] {} — {}", if c.ok { "ok" } else { "XX" }, c.name, c.detail);
+        }
+    }
+    if !ok {
+        bail!("lightbox verification failed");
+    }
+    Ok(())
 }
 
 fn write_preview_jpeg(path: &Path, img: &RgbImage, quality: u8) -> Result<()> {
@@ -549,6 +622,9 @@ fn main() -> Result<()> {
                 bail!("verification failed");
             }
             Ok(())
+        }
+        Command::Lightbox { inputs, output, formats, aspect, width, quality, verify, json } => {
+            cmd_lightbox(&assign_formats(expand_inputs(inputs)?, formats)?, output, *aspect, *width, *quality, *verify, *json)
         }
         Command::Bench { dir, quality, jobs, out_dir, surface, style, json } => {
             let opts = FrameOptions::new().with_surface(surface.to_surface()).with_style(style.to_style());

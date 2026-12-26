@@ -3,7 +3,7 @@
 
 use gpui_kit::*;
 use platen_core::exif_meta::format_number;
-use platen_core::{FrameStyle, MatSurface, SignaturePlatform, SignatureTone};
+use platen_core::{FilmFormat, FrameStyle, MatSurface, SignaturePlatform, SignatureTone};
 
 use super::export::{ExportState, ExportTarget};
 use super::{PlatenApp, INSPECTOR_W};
@@ -271,6 +271,43 @@ impl PlatenApp {
         )
     }
 
+    /// Light table: which film the selected photo lies on.
+    fn render_film_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chosen = self.photos.get(self.selected).and_then(|e| e.format);
+        let options = std::iter::once(None).chain(FilmFormat::ALL.map(Some));
+        let chips: Vec<AnyElement> = options
+            .map(|format| {
+                let label = format.map_or("自动", FilmFormat::label);
+                choice_chip(
+                    format!("film-{}", format.map_or("auto", FilmFormat::slug)),
+                    label,
+                    format!("画幅 {label}"),
+                    chosen == format,
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_film_format(format, cx);
+                        this.focus_root(window, cx);
+                    }),
+                )
+            })
+            .collect();
+        let frame = self.lightbox.as_ref().and_then(|l| l.table.as_ref()).and_then(|(plan, _)| plan.frames.get(self.selected));
+        let note = frame.map(|f| {
+            let crop = if f.is_cropped() { "围绕人脸与主体裁切" } else { "完整画面" };
+            format!("{} · {:.0} × {:.0} mm · {crop}", f.format.label(), f.mm.0, f.mm.1)
+        });
+        section(
+            section_header("画幅", "FILM"),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(field_label("所有底片同一比例尺", Some(format!("仅第 {:02} 张", self.selected + 1))))
+                .child(div().flex().flex_row().flex_wrap().gap(px(5.)).children(chips))
+                .child(text(note.unwrap_or_default(), 9.5, theme::FAINT).px(px(2.))),
+            false,
+        )
+    }
+
     fn render_capture_section(&self) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(entry) = self.photos.get(self.selected) {
@@ -313,8 +350,13 @@ impl PlatenApp {
     }
 
     pub(super) fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut blocks = self.render_frame_sections(cx);
-        blocks.push(self.render_work_section(cx));
+        let mut blocks = if self.lightbox.is_some() {
+            vec![self.render_film_section(cx)]
+        } else {
+            let mut blocks = self.render_frame_sections(cx);
+            blocks.push(self.render_work_section(cx));
+            blocks
+        };
         blocks.push(self.render_capture_section());
 
         div()
@@ -417,7 +459,10 @@ impl PlatenApp {
                 }
                 col.into_any_element()
             }
-            ExportState::Idle => text("JPEG 96 · 300 dpi · ICC 与 EXIF 原样保留", 9.5, theme::FAINT).into_any_element(),
+            ExportState::Idle => {
+                let note = if self.lightbox.is_some() { "JPEG 96 · 300 dpi · 统一转为 sRGB" } else { "JPEG 96 · 300 dpi · ICC 与 EXIF 原样保留" };
+                text(note, 9.5, theme::FAINT).into_any_element()
+            }
         }
     }
 

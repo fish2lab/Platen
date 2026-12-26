@@ -19,3 +19,6 @@ fontdb.workspace = true
 fast_image_resize.workspace = true
 resvg.workspace = true
 libc = "0.2"
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-vision.workspace = true

@@ -24,6 +24,9 @@ swash = "0.2"
 fontdb = "0.24"
 fast_image_resize = "6.2"
 resvg = { version = "0.49", default-features = false }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSString", "objc2-core-foundation"] }
+objc2-vision = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "VNDetectFaceRectanglesRequest", "VNGenerateAttentionBasedSaliencyImageRequest", "VNObservation", "VNRequest", "VNRequestHandler", "VNTypes"] }
 
 [profile.dev]
 opt-level = 1

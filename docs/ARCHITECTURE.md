@@ -179,6 +179,14 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + EXIF + 输�
 - `plan_jobs(specs, out_dir)` 为每个 `(input, options)` 生成 `BatchJob { input, output, options.sanitized() }`，顺序与 specs 一致：文件名为 `output_file_name`（`<stem>__<surface>__<style>[-plain].jpg`）；用小写化的 `HashSet` 登记已用名，任何冲突（同 stem 的 `A.jpg` + `A.jpeg`、或仅大小写不同——在默认大小写不敏感的 APFS 上是**同一个文件**）取最小可用的 `-2`、`-3`… 后缀，最终名字也登记，后续任务不会再撞上。CLI batch、App 导出全部、App 导出当前都用它命名。
 - `run_batch(jobs, quality, threads, progress)`：创建独立的有界 rayon 线程池（`workers = threads.max(1).min(total.max(1))`，线程名 `platen-export-{i}`），`pool.install` 内 `into_par_iter().enumerate()` 并行跑 `render_file`。每个任务独立完成解码/合成/编码，峰值内存由 worker 数而非批大小决定（每个 100MP worker 约 0.6 GB）。通过 `AtomicUsize` 计数并在每个任务完成时调用 `progress(BatchProgress { done, total, label, ok, elapsed_ms })`（回调发生在 worker 线程）。结果按任务序号收集后拆分为 `outputs` / `errors`，返回 `BatchSummary`（total/succeeded/failed/workers/wall_ms/peak_rss_mb/output_bytes/outputs/errors）；`outputs` 中每条 `RenderReport` 带实际 `plate`，可直接驱动 `verify`。
 
+## 4a. 灯箱（`lightbox.rs`、`subject.rs`）
+
+- `plan_lightbox`：纯几何。每张照片得到画幅（`FilmFormat::native` 按长宽比，或指定）、片窗内的裁切范围、毫米尺寸；135 按横竖分组剪成最多 6 格的片条，120 单张，4×5 单页；645 横幅与 135 竖幅所在胶片竖放。枚举剪法 × 24 种行宽，以轮廓接近画面比例、铺得满、片条长为评分取最优。所有片窗共用一个 `px_per_mm`，尺寸各自取整，因此同画幅像素大小一致。胶片不做随机倾斜：片窗保持像素矩形，才能逐像素校验。
+- `develop`：DCT 缩放解码 → 转正 → 转 sRGB → 裁切并缩放到片窗像素。只有需要裁切的照片才调用 `subject::find_subject`（Vision 人脸矩形 + 注意力显著性）；`place_crop` 先居中，再只移动到容得下人脸与主体为止。Vision 不可用时居中裁切。
+- `compose_lightbox`：乳白板（径向衰减、云纹、颗粒）与金属边框、接触阴影、片基（有符号距离场描出齿孔、4×5 缺口与圆角）、照片、片边字（机身 / 焦距 / 光圈 / 快门、编号、日期；小于 5 px 不画）。照片像素不被灯光染色。
+- `render_lightbox` 用 6 个 worker，嵌入 sRGB、不写 EXIF；`verify_lightbox` 回读成片，查尺寸、ICC、统一比例尺（≤ 0.51 px）和每张画面的 PSNR（≥ 36 dB）。
+- App（`app/lightbox.rs`）：先用缩略图铺一版，再读需要的文件重铺（缩略图已够清晰且不裁切的不读）；`lightbox_seq` / `lightbox_latest` 与查看器同一套取消方式。扫描文件夹期间等 `finish_scan` 再铺。
+
 ## 5. 导出校验（`verify.rs`）
 
 `verify_export(input, output, opts, check_pixels)` 读两端头部解析容器与元数据，重算期望版式并输出 `VerifyReport { ok, checks: Vec<VerifyCheck>, ... }`，全部 check 通过才 `ok = true`。期望值与导出共享 `export_plan` / `ExportColor`，不各自重新推导。检查项：
@@ -213,6 +221,7 @@ assemble：jpeg.rs::assemble_with_extras（SOI + APP0 JFIF 300dpi + EXIF + 输�
 | `src/main.rs` | 动作声明、启动参数、键位表、菜单、窗口选项 |
 | `src/app/mod.rs` | `PlatenApp` 状态、`frame_options`、持久化（`persist`）、toast、根 `Render` 与动作分派 |
 | `src/app/library.rs` | 打开路径（`load_paths` / 选择器）、缩略图队列、选择与 `step`、作品名输入同步 |
+| `src/app/lightbox.rs` | 灯箱视图：草稿 / 终稿两遍铺片、点选、逐张画幅、导出 |
 | `src/app/preview.rs` | base 缓存、乐观首帧、2000 px 预览请求 |
 | `src/app/export.rs` | `ExportTarget` / `ExportState`、导出目录、导出当前 / 全部、取消、访达定位 |
 | `src/app/viewer_mode.rs` | 原图查看器的解码、缩放、平移与视图 |

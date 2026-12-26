@@ -13,7 +13,7 @@ use crate::paths::{display_path, file_name};
 
 /// Export subfolder used when no fixed directory is chosen.
 pub const EXPORT_SUBDIR: &str = "Platen Exports";
-const QUALITY: u8 = 96;
+pub(super) const QUALITY: u8 = 96;
 /// How often the batch progress slot is drained into the UI.
 const PROGRESS_TICK: Duration = Duration::from_millis(90);
 
@@ -50,6 +50,14 @@ pub(super) enum ExportState {
 pub(super) enum Reveal {
     File(PathBuf),
     Folder(PathBuf),
+}
+
+/// A finished single-file export.
+pub(super) struct SingleExport {
+    pub(super) path: PathBuf,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) bytes: u64,
 }
 
 impl ExportState {
@@ -145,7 +153,7 @@ impl PlatenApp {
 
     /// Shared guard: refuse while another export (even one whose UI moved on)
     /// is still writing.
-    fn can_start_export(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn can_start_export(&mut self, cx: &mut Context<Self>) -> bool {
         if self.photos.is_empty() || self.export_state.is_running() {
             return false;
         }
@@ -156,7 +164,11 @@ impl PlatenApp {
         true
     }
 
+    /// ⌘E exports what the canvas shows: the light table or the framed photo.
     pub(super) fn start_export_current(&mut self, cx: &mut Context<Self>) {
+        if self.lightbox.is_some() {
+            return self.start_export_lightbox(cx);
+        }
         if !self.can_start_export(cx) {
             return;
         }
@@ -167,44 +179,45 @@ impl PlatenApp {
         let Some(job) = plan_jobs(&self.export_specs(), &out_dir).into_iter().nth(idx) else {
             return;
         };
-        self.export_state = ExportState::Running {
-            done: 0,
-            total: 1,
-            label: self.photos[idx].file_name.clone(),
-            started: Instant::now(),
-            cancel: None,
-        };
+        self.run_single_export(self.photos[idx].file_name.clone(), cx, move || {
+            let report = render_file(&job.input, &job.output, &job.options, QUALITY)?;
+            Ok(SingleExport { width: report.output_width, height: report.output_height, bytes: report.output_bytes, path: job.output })
+        });
+    }
+
+    /// Write one file in the background and report on it.
+    pub(super) fn run_single_export(
+        &mut self,
+        label: String,
+        cx: &mut Context<Self>,
+        render: impl FnOnce() -> platen_core::Result<SingleExport> + Send + 'static,
+    ) {
+        let started = Instant::now();
+        self.export_state = ExportState::Running { done: 0, total: 1, label, started, cancel: None };
         self.export_inflight.store(true, Ordering::SeqCst);
         let inflight = self.export_inflight.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-                    let t0 = Instant::now();
-                    let report = render_file(&job.input, &job.output, &job.options, QUALITY).map_err(|e| e.to_string())?;
-                    Ok::<_, String>((report, job.output, t0.elapsed()))
-                })
-                .await;
+            let result = cx.background_spawn(async move { render() }).await;
             inflight.store(false, Ordering::SeqCst);
             let _ = this.update(cx, |app, cx| {
                 app.export_state = match result {
-                    Ok((report, out_path, elapsed)) => ExportState::Finished {
+                    Ok(done) => ExportState::Finished {
                         ok: true,
-                        message: format!("已导出 {}", file_name(&out_path)),
+                        message: format!("已导出 {}", file_name(&done.path)),
                         detail: Some(format!(
                             "{} × {} · {:.1} MB · {:.2} s",
-                            report.output_width,
-                            report.output_height,
-                            report.output_bytes as f64 / 1_048_576.0,
-                            elapsed.as_secs_f64()
+                            done.width,
+                            done.height,
+                            done.bytes as f64 / 1_048_576.0,
+                            started.elapsed().as_secs_f64()
                         )),
-                        reveal: Some(Reveal::File(out_path)),
+                        reveal: Some(Reveal::File(done.path)),
                     },
                     Err(err) => ExportState::Finished {
                         ok: false,
                         message: "导出失败".into(),
-                        detail: Some(err),
+                        detail: Some(err.to_string()),
                         reveal: None,
                     },
                 };

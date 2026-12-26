@@ -3,8 +3,9 @@
 use std::time::Duration;
 
 use gpui_kit::base::box_shadow;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use platen_core::build_layout;
+use platen_core::{build_layout, LIGHTBOX_ASPECT, LIGHTBOX_EXPORT_WIDTH};
 
 use super::{PlatenApp, ToastKind, STATUS_H, STRIP_W, TITLEBAR_H};
 use crate::paths::display_path;
@@ -17,6 +18,7 @@ const PREVIEW_FADE_MS: u64 = 180;
 impl PlatenApp {
     pub(super) fn render_titlebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let can_export = !self.photos.is_empty() && !self.export_state.is_running();
+        let in_lightbox = self.lightbox.is_some();
         let entry = self.photos.get(self.selected);
         let mut center: Vec<AnyElement> = Vec::new();
         match entry {
@@ -100,16 +102,26 @@ impl PlatenApp {
                         cx.listener(|this, _: &ClickEvent, _, cx| this.open_any(cx)),
                     ))
                     .child(screen_button(
-                        "export-all",
-                        "导出全部",
-                        Some("⇧⌘E"),
-                        ButtonKind::Outline,
-                        can_export,
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.start_export_all(cx)),
+                        "toggle-lightbox",
+                        if in_lightbox { "返回装裱" } else { "灯箱" },
+                        Some("L"),
+                        ButtonKind::Ghost,
+                        !self.photos.is_empty(),
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_lightbox(cx)),
                     ))
+                    .when(!in_lightbox, |row| {
+                        row.child(screen_button(
+                            "export-all",
+                            "导出全部",
+                            Some("⇧⌘E"),
+                            ButtonKind::Outline,
+                            can_export,
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.start_export_all(cx)),
+                        ))
+                    })
                     .child(screen_button(
                         "export-current",
-                        "导出当前",
+                        if in_lightbox { "导出灯箱" } else { "导出当前" },
                         Some("⌘E"),
                         ButtonKind::Primary,
                         can_export,
@@ -233,7 +245,9 @@ impl PlatenApp {
         let final_img = key.as_ref().and_then(|k| self.preview.as_ref().filter(|p| &p.key == k));
         let opt_img = key.as_ref().and_then(|k| self.optimistic.as_ref().filter(|p| &p.key == k));
 
-        let body: AnyElement = if let Some(base) = final_img.or(opt_img) {
+        let body: AnyElement = if let Some(state) = &self.lightbox {
+            self.render_lightbox_table(state, window, cx)
+        } else if let Some(base) = final_img.or(opt_img) {
             let (iw, ih) = (base.width as f32, base.height as f32);
             let scale = (avail_w / iw).min(avail_h / ih).max(0.01);
             let dw = (iw * scale).floor().max(1.0);
@@ -325,7 +339,7 @@ impl PlatenApp {
                     .right(px(18.))
                     .child(text("双击或 Space 查看原图", 10.0, theme::FAINT)),
             );
-            if self.preview_loading && self.preview_error.is_none() {
+            if self.lightbox.as_ref().map_or(self.preview_loading && self.preview_error.is_none(), |l| l.loading) {
                 root = root.child(
                     div()
                         .absolute()
@@ -392,16 +406,18 @@ impl PlatenApp {
     }
 
     pub(super) fn render_statusbar(&self) -> AnyElement {
-        const HINTS: [(&str, &str); 7] = [
+        const LIGHTBOX_HINTS: &[(&str, &str)] = &[("← →", "切换"), ("Space", "原图"), ("L", "返回装裱"), ("Tab", "专注")];
+        const HINTS: &[(&str, &str)] = &[
             ("← →", "切换"),
             ("Space", "原图"),
             ("1 2 3", "底纸"),
             ("B", "版式"),
             ("H", "细线"),
             ("C", "题注"),
+            ("L", "灯箱"),
             ("Tab", "专注"),
         ];
-        let left: Vec<AnyElement> = HINTS
+        let left: Vec<AnyElement> = if self.lightbox.is_some() { LIGHTBOX_HINTS } else { HINTS }
             .iter()
             .map(|(key, action)| {
                 div()
@@ -436,7 +452,11 @@ impl PlatenApp {
                     .into_any_element(),
             );
             right.push(vsep(10.));
-            right.push(text(format!("成片 {} × {}  ·  {mp:.0} MP", layout.canvas_w, layout.canvas_h), 9.5, theme::FAINT).into_any_element());
+            let size = match &self.lightbox {
+                Some(_) => format!("灯箱 {LIGHTBOX_EXPORT_WIDTH} × {:.0}", LIGHTBOX_EXPORT_WIDTH as f32 / LIGHTBOX_ASPECT),
+                None => format!("成片 {} × {}  ·  {mp:.0} MP", layout.canvas_w, layout.canvas_h),
+            };
+            right.push(text(size, 9.5, theme::FAINT).into_any_element());
             right.push(vsep(10.));
             right.push(text(icc, 9.5, theme::FAINT).truncate().into_any_element());
         }

@@ -37,6 +37,7 @@ gpui_kit::actions!(
         ViewerZoom200,
         BlurInput,
         ToggleFocus,
+        ToggleLightbox,
         ExitFocus,
         QuitApp
     ]
@@ -66,7 +67,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> LaunchArgs {
 
 /// Bindings shared by every key context: commands that make sense even while
 /// typing in a field or viewing the original.
-const GLOBAL_CONTEXTS: [&str; 3] = ["Platen", "PlatenInput", "PlatenViewer"];
+const GLOBAL_CONTEXTS: [&str; 4] = ["Platen", "PlatenInput", "PlatenLightbox", "PlatenViewer"];
 
 fn key_bindings() -> Vec<KeyBinding> {
     let mut bindings = vec![
@@ -86,6 +87,18 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("tab", ToggleFocus, Some("Platen")),
         KeyBinding::new("escape", ExitFocus, Some("Platen")),
         KeyBinding::new("space", OpenViewer, Some("Platen")),
+        KeyBinding::new("l", ToggleLightbox, Some("Platen")),
+        // Light table: no mat shortcuts, their effect would be invisible.
+        KeyBinding::new("l", ToggleLightbox, Some("PlatenLightbox")),
+        KeyBinding::new("escape", ToggleLightbox, Some("PlatenLightbox")),
+        KeyBinding::new("left", PrevPhoto, Some("PlatenLightbox")),
+        KeyBinding::new("up", PrevPhoto, Some("PlatenLightbox")),
+        KeyBinding::new("k", PrevPhoto, Some("PlatenLightbox")),
+        KeyBinding::new("right", NextPhoto, Some("PlatenLightbox")),
+        KeyBinding::new("down", NextPhoto, Some("PlatenLightbox")),
+        KeyBinding::new("j", NextPhoto, Some("PlatenLightbox")),
+        KeyBinding::new("tab", ToggleFocus, Some("PlatenLightbox")),
+        KeyBinding::new("space", OpenViewer, Some("PlatenLightbox")),
         // Text input focused: single-letter shortcuts go to the field; Esc leaves it.
         KeyBinding::new("escape", BlurInput, Some("PlatenInput")),
         // Original-image viewer.
@@ -142,6 +155,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("切换版式", CycleStyle),
             MenuItem::action("切换细线", ToggleHairline),
             MenuItem::action("切换题注", ToggleCaption),
+            MenuItem::action("灯箱", ToggleLightbox),
             MenuItem::action("专注预览", ToggleFocus),
         ]),
     ]

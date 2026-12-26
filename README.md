@@ -65,16 +65,17 @@ platen-app [--folder|-f <dir|file.jpg>]… [--out|-o <dir>] [<dir|file.jpg>…] 
 | `1` / `2` / `3` | 底纸：档案纸白 / 棉浆暖白 / 暗房炭黑 |
 | `b` | 版式循环：Colophon → Folio → Museum |
 | `h` / `c` | 开关细线 / 开关题注 |
+| `l` | 灯箱：所有照片按同一毫米比例并列；再按 `l` 或 `Esc` 返回装裱 |
 | `Tab` / `Esc` | 进入 / 退出专注预览（隐藏底片条与检查器）；`Esc` 也会关掉当前提示 |
 | `Space` | 打开原图查看器（焦点在文本输入框时输入空格，不触发） |
 | 查看器内 `0` / `1 2 3 4` | 缩放：装裱大小 / 25% / 50% / 100% / 200% |
 | 查看器内 `←/→`（或 `k/j`）、滚轮 / 拖动、双击 | 上一张 / 下一张、平移、100% ↔ 装裱大小切换 |
 | 查看器内 `Esc` / `z` / `Space` | 关闭查看器回到装裱台 |
-| `⌘E` / `⇧⌘E` / `⌘.` | 导出当前 / 批量导出全部 / 取消批量导出 |
+| `⌘E` / `⇧⌘E` / `⌘.` | 导出当前（灯箱视图中导出整张灯箱）/ 批量导出全部 / 取消批量导出 |
 | `⌘O` / `⇧⌘O` | 打开照片或文件夹（联合选择器）/ 仅打开文件夹 |
 | `⌘Q` | 退出（关闭窗口同样退出） |
 
-`⌘E` / `⇧⌘E` / `⌘.` / `⌘O` / `⇧⌘O` / `⌘Q` 在文本输入与查看器中同样生效。App 源码按职责分在 `crates/platen-app/src/app/`：`library.rs`（打开、缩略图、选择、逐张作品名）、`preview.rs`（乐观首帧与 2000 px 预览）、`export.rs`（导出目录、单张 / 批量、取消与访达定位）、`viewer_mode.rs`（原图查看器）、`chrome.rs`（标题栏、胶片条、画布、状态栏、toast）、`inspector.rs`（检查器）；`paths.rs` 解析打开路径，`settings.rs` 负责持久化，`widgets.rs` 是无状态控件，`viewer.rs` 是查看器纯几何。胶片条与“导出全部”的版号由排序后的列表序号决定（`idx + 1`）。
+`⌘E` / `⇧⌘E` / `⌘.` / `⌘O` / `⇧⌘O` / `⌘Q` 在文本输入与查看器中同样生效。App 源码按职责分在 `crates/platen-app/src/app/`：`library.rs`（打开、缩略图、选择、逐张作品名）、`preview.rs`（乐观首帧与 2000 px 预览）、`export.rs`（导出目录、单张 / 批量、取消与访达定位）、`lightbox.rs`（灯箱视图与画幅）、`viewer_mode.rs`（原图查看器）、`chrome.rs`（标题栏、胶片条、画布、状态栏、toast）、`inspector.rs`（检查器）；`paths.rs` 解析打开路径，`settings.rs` 负责持久化，`widgets.rs` 是无状态控件，`viewer.rs` 是查看器纯几何。胶片条与“导出全部”的版号由排序后的列表序号决定（`idx + 1`）。
 
 - 导出目录优先级：`--out` > 已记住的导出目录（`~/Library/Application Support/Platen/settings.json`，可用 `PLATEN_CONFIG_DIR` 隔离）> 跟随当前项目（`<当前文件夹>/Platen Exports`）。检查器底部“选择目录…”与“跟随项目”即时保存，“打开”在访达中打开导出目录；打开单张 JPEG 时“跟随项目”指向该文件所在目录下的 `Platen Exports`。选择目录后若焦点原在输入框，对话框关闭会归还主画布焦点。
 - 打开路径：选择器、拖拽和命令行位置参数统一走 `paths::expand_paths`——文件夹内列出一层 JPEG（自然排序），单文件校验扩展名，规范化去重；所有输入（文件夹算它自己，文件算其所在目录）的最深公共目录作为“当前项目”，空文件夹也显示它自己的路径。空结果 / 非 JPEG / 不存在的路径给出中文提示且不破坏已载入的照片。
@@ -108,6 +109,15 @@ platen-app [--folder|-f <dir|file.jpg>]… [--out|-o <dir>] [<dir|file.jpg>…] 
 ```
 
 说明：`batch` 按自然文件顺序编版号（与 App 胶片条一致），`--plate N` 指定第一张的版号；manifest 的每条输出记录了实际 `plate`，`verify` 批量输出时以它为准。文件名为 `<stem>__<surface>__<style>[-plain].jpg`，大小写不敏感冲突时追加 `-2`、`-3`…。`preview` / `render` / `batch` / `verify` 共用内容参数：`--title <标题>`、`--social x|bilibili|github|qq|instagram|weibo|youtube`、`--handle <账号>`、`--sig-tone auto|black|white`；`verify` 用同一组参数复算期望画布与像素。`--quality` 限制 1..=100，`preview --width` 限制 2..=32768，`--jobs` 限制 1..=64。
+
+### 灯箱
+
+```bash
+# 每张按形状取默认画幅，--format 逐张指定；--verify 回读成片，逐张与源照片比对
+./target/release/platen lightbox test -o exports/lightbox.jpg --format DSCF0181.JPG=4x5 --format _FSH0187.jpg=66 --verify
+```
+
+多张照片铺在一张背光灯箱上，全部用同一把毫米尺：135 = 24×36、645 = 56×42、66 = 56×56、67 = 56×69、69 = 56×84、4×5 = 94×119，所以 4×5 的画面约是 135 的 13 倍大，不会排成等大缩略图。默认按形状选画幅并保留完整画面（135 只有 24×36 一种片窗，不是 3:2 的会裁；约 2:1 以上按 XPan 式全景沿片长展开）；指定画幅则按该片窗裁切，用 macOS Vision 找人脸与主体来放置裁切框。默认 16:9、7680 px 宽（`--aspect`、`--width`）。成片统一转 sRGB，不带任何一张的 EXIF。App 中按 `L` 进入，点底片选中，在检查器里换画幅；画幅选择只在本次打开期间有效。
 
 ### 打包
 
@@ -182,7 +192,7 @@ PLATEN_BIN=./target/release/platen ./scripts/smoke_test.sh
 - `crates/platen-core/tests/real_photos.rs`：真实 `test/` 照片头部校验与全分辨率渲染 + `verify --pixels`（`test/` 不存在时自动跳过）。
 - `crates/platen-core/tests/regressions.rs`：畸形 ICC 标签不 panic、旋转源图导出/校验、无尺寸标签 EXIF、XMP/IPTC/FlashPix/COM 原样保留、批处理连续编号、取消的批处理不写出任何文件。
 - `crates/platen-core/tests/acceptance.rs`：本轮验收发现的 13 类缺陷各一个回归测试（APP14/MPF 丢弃、COM 不叠加、灰度 ICC→sRGB、CMYK 拒绝、比色法 sRGB 判定、拒绝覆盖源文件、原子写入无残留、极端全景、细线间距与分辨率无关、EXIF 缩略图两种槽位、1 MiB 头部恰好切在段边界、8 种方向步长、样式标签不与题注快捷键冲突）；关键修复用变异测试确认（把实现改回旧行为，15 个变异全部被测试抓住）。
-- `scripts/smoke_test.sh`：6 个步骤（release 版约 8 s），输出逐步 PASS/FAIL 与耗时表。
+- `scripts/smoke_test.sh`：7 个步骤（release 版约 8 s），输出逐步 PASS/FAIL 与耗时表。
 - App 交互通过 `gpui-kit` driver 模式（`--features driver`，`GPUI_KIT_DRIVER=stdin`）实测：点击缩略图、`1/2/3`、`B`、`H/C`、`Tab/Esc`、`←/→` 首尾环绕、胶片条滚动、窗口 resize（1180×760 / 1600×1000）、导出当前与导出全部（进度与完成文案）、乐观首帧（切图立即出现新底纸与低清照片，最终图淡入）、标题/署名输入与平台/色调选择、输入聚焦时快捷键屏蔽与 Esc 归还焦点、单张 JPEG 模式、固定导出目录记忆与“跟随项目”切换、双击/Space 打开原图查看器、25/50/100/200% 缩放、滚轮与拖动平移、查看器内切图与关闭。第三轮（`GPUI_KIT_DRIVER=socket:…`）另测：逐张作品名（导出全部后用 `verify --pixels` 正向逐张核对、反向给无标题照片套标题必 FAIL）、偏好 / 署名 / 作品名跨重启恢复（含输入中直接 `⌘Q`）、批量导出中 `⌘.` 取消与“在访达中显示”、CMYK 文件载入即跳过并 toast、空文件夹提示显示真实路径、`↑/↓` 切图、最小窗口 980×640 与专注模式。
 - 独立代码审查与 QA 记录见 [docs/CODE_REVIEW.md](docs/CODE_REVIEW.md)（含基线问题清单与修复状态）；人工验收清单见 [docs/QA_CHECKLIST.md](docs/QA_CHECKLIST.md)。
 

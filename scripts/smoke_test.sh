@@ -499,6 +499,17 @@ step_jpeg_integrity() {
   return 0
 }
 
+# Step 7: every test photo on one light table, each picture checked against its source.
+step_lightbox() {
+  local out="$OUT_DIR/lightbox.jpg" log="$OUT_DIR/lightbox.log"
+  if ! "$PLATEN_BIN" lightbox "$TEST_DIR" -o "$out" --format "${FILES[0]##*/}=4x5" --verify > "$log" 2>&1; then
+    cat "$log" >&2
+    fail "platen lightbox failed"
+    return 1
+  fi
+  head -1 "$log"
+}
+
 run_step() {
   local name="$1" fn="$2"
   local start end dur rc status
@@ -544,6 +555,7 @@ run_step "3. render paper+darkroom" step_render
 run_step "4. batch darkroom/colophon" step_batch
 run_step "5. verify --pixels" step_verify
 run_step "6. JPEG magic & size" step_jpeg_integrity
+run_step "7. lightbox --verify" step_lightbox
 
 print_summary
 
